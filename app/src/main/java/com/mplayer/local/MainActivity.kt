@@ -11,11 +11,13 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.mplayer.local.lyrics.LyricsResolver
 import com.mplayer.local.playback.PlaybackController
+import com.mplayer.local.ui.components.MiniPlayerBar
 import com.mplayer.local.ui.library.LibraryScreen
 import com.mplayer.local.ui.nav.Navigator
 import com.mplayer.local.ui.nav.Route
@@ -86,13 +88,7 @@ class MainActivity : ComponentActivity() {
                 Box(Modifier.fillMaxSize().background(MplayerTheme.colors.paper)) {
                     when (route) {
                         Route.Library -> LibraryScreen(
-                            currentTitle = playback.title,
-                            currentArtist = playback.artist,
-                            isPlaying = playback.isPlaying,
-                            queueSize = playback.queueSize,
                             onPlayTrack = { tracks, index -> controller.playTracks(tracks, index) },
-                            onTogglePlayPause = { controller.togglePlayPause() },
-                            onOpenNowPlaying = { navigator.open(Route.NowPlaying) },
                             onOpenPlaylist = { navigator.open(Route.PlaylistDetail(it)) },
                             playlistsModel = playlistsModel,
                         )
@@ -119,6 +115,21 @@ class MainActivity : ComponentActivity() {
                                 ?.name ?: "PLAYLIST",
                             onBack = { navigator.back() },
                             onPlayTrack = { tracks, index -> controller.playTracks(tracks, index) },
+                        )
+                    }
+
+                    // 全局迷你播放条:曲库/歌单详情页显示(播放页/队列页自带上下文,不重复)。
+                    // 恢复暂停态(无元数据)时也显示,保证断点续播入口(M1 I2;M2 上提到根布局覆盖详情页)
+                    if (route != Route.NowPlaying && route != Route.QueueEditor &&
+                        (playback.title != null || playback.queueSize > 0)
+                    ) {
+                        MiniPlayerBar(
+                            title = playback.title ?: "—",
+                            artist = playback.artist,
+                            isPlaying = playback.isPlaying,
+                            onTogglePlayPause = { controller.togglePlayPause() },
+                            onOpen = { navigator.open(Route.NowPlaying) },
+                            modifier = Modifier.align(Alignment.BottomCenter),
                         )
                     }
                 }

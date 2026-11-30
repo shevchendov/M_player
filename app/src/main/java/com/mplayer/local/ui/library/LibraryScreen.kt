@@ -41,7 +41,6 @@ import com.mplayer.local.ServiceLocator
 import com.mplayer.local.data.db.GroupBy
 import com.mplayer.local.data.db.TrackEntity
 import com.mplayer.local.data.scanner.LibraryRepository
-import com.mplayer.local.ui.components.MiniPlayerBar
 import com.mplayer.local.ui.components.TrackRow
 import com.mplayer.local.ui.playlist.PlaylistsScreen
 import com.mplayer.local.ui.playlist.PlaylistsViewModel
@@ -86,16 +85,10 @@ private val TABS = listOf(
 
 private fun modeForTab(index: Int): Mode = TABS[index].mode ?: Mode.Flat
 
-/** 曲库主页(设计草图①;M2 三视图 + 搜索,spec F1)。 */
+/** 曲库主页(设计草图①;M2 三视图 + 搜索,spec F1)。迷你条已上移 MainActivity(全局覆盖)。 */
 @Composable
 fun LibraryScreen(
-    currentTitle: String? = null,
-    currentArtist: String? = null,
-    isPlaying: Boolean = false,
-    queueSize: Int = 0,
     onPlayTrack: (List<TrackEntity>, Int) -> Unit = { _, _ -> },
-    onTogglePlayPause: () -> Unit = {},
-    onOpenNowPlaying: () -> Unit = {},
     onOpenPlaylist: (Long) -> Unit = {},
     playlistsModel: PlaylistsViewModel? = null,
 ) {
@@ -290,19 +283,9 @@ fun LibraryScreen(
                 }
             }
         }
-
-        // 底部迷你播放条:恢复暂停态(无元数据)时也显示,保证断点续播入口(I2)
-        if (currentTitle != null || queueSize > 0) {
-            MiniPlayerBar(
-                title = currentTitle ?: "—",
-                artist = currentArtist,
-                isPlaying = isPlaying,
-                onTogglePlayPause = onTogglePlayPause,
-                onOpen = onOpenNowPlaying,
-                modifier = Modifier.align(Alignment.BottomCenter),
-            )
-        }
     }
+
+    // 底部留白由各列表 contentPadding 提供(I8),迷你条在 MainActivity 根布局悬浮
 }
 
 /** 分组二级页:`← 组名` + 组内曲目(复用 TrackRow)。 */
