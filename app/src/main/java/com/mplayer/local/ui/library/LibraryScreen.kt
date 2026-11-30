@@ -10,6 +10,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -37,17 +38,25 @@ import com.mplayer.local.ui.theme.HorizontalRule
 import com.mplayer.local.ui.theme.MplayerTheme
 import com.mplayer.local.ui.theme.MplayerType
 
-private fun requiredPermissions(): Array<String> =
+private fun audioPermissions(): Array<String> =
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-        arrayOf(Manifest.permission.READ_MEDIA_AUDIO, Manifest.permission.POST_NOTIFICATIONS)
+        arrayOf(Manifest.permission.READ_MEDIA_AUDIO)
     } else {
         arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
     }
 
-private fun hasAllPermissions(context: android.content.Context): Boolean =
-    requiredPermissions().all {
+private fun notificationPermission(): String? =
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) Manifest.permission.POST_NOTIFICATIONS else null
+
+private fun hasAudioPermissions(context: android.content.Context): Boolean =
+    audioPermissions().all {
         ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
     }
+
+private fun hasNotificationPermission(context: android.content.Context): Boolean =
+    notificationPermission()?.let {
+        ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
+    } ?: true
 
 /** 曲库主页(设计草图①)。 */
 @Composable
@@ -55,6 +64,7 @@ fun LibraryScreen(
     currentTitle: String? = null,
     currentArtist: String? = null,
     isPlaying: Boolean = false,
+    queueSize: Int = 0,
     onPlayTrack: (List<TrackEntity>, Int) -> Unit = { _, _ -> },
     onTogglePlayPause: () -> Unit = {},
 ) {
@@ -71,14 +81,26 @@ fun LibraryScreen(
     })
     val state by model.state.collectAsStateWithLifecycle()
 
-    val permissions = remember { requiredPermissions() }
-    val launcher = rememberLauncherForActivityResult(
+    val audio = remember { audioPermissions() }
+    val audioLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
     ) { result -> model.onPermissionResult(granted = result.values.all { it }) }
 
+    // 通知权限独立申请、独立处理:拒绝只影响通知显示,不门控曲库(设计 Task 9 意图)
+    val notifyLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { }
+
     LaunchedEffect(Unit) {
-        if (hasAllPermissions(context)) model.onPermissionResult(granted = true)
-        else launcher.launch(permissions)
+        // 音频权限门控曲库;通知权限仅提示一次,结果忽略
+        if (hasAudioPermissions(context)) {
+            model.onPermissionResult(granted = true)
+        } else {
+            audioLauncher.launch(audio)
+        }
+        if (!hasNotificationPermission(context)) {
+            notificationPermission()?.let { notifyLauncher.launch(it) }
+        }
     }
 
     val c = MplayerTheme.colors
@@ -110,16 +132,22 @@ fun LibraryScreen(
 
             when (val s = state) {
                 is LibraryUiState.PermissionDenied -> PermissionDeniedPane(
-                    onGrant = { launcher.launch(permissions) },
+                    onGrant = { audioLauncher.launch(audio) },
                 )
 
                 LibraryUiState.Loading -> PaneMessage("[扫描中…]")
+
+                LibraryUiState.Error -> PaneMessage("[ERROR]")
 
                 is LibraryUiState.Ready ->
                     if (s.tracks.isEmpty()) {
                         PaneMessage("NO TRACKS")
                     } else {
-                        LazyColumn(Modifier.fillMaxSize()) {
+                        LazyColumn(
+                            Modifier.fillMaxSize(),
+                            // 底部留白:迷你播放条悬浮时不遮挡最后曲目(I8)
+                            contentPadding = PaddingValues(bottom = 72.dp),
+                        ) {
                             itemsIndexed(s.tracks) { i, track ->
                                 TrackRow(i, track) { onPlayTrack(s.tracks, i) }
                             }
@@ -128,10 +156,10 @@ fun LibraryScreen(
             }
         }
 
-        // 底部迷你播放条(Task 7 接线后显示)
-        if (currentTitle != null) {
+        // 底部迷你播放条:恢复暂停态(无元数据)时也显示,保证断点续播入口(I2)
+        if (currentTitle != null || queueSize > 0) {
             MiniPlayerBar(
-                title = currentTitle,
+                title = currentTitle ?: "—",
                 artist = currentArtist,
                 isPlaying = isPlaying,
                 onTogglePlayPause = onTogglePlayPause,

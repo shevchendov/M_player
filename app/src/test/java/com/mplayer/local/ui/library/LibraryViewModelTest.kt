@@ -84,4 +84,25 @@ class LibraryViewModelTest {
         advanceUntilIdle()
         assertEquals(1, refreshCount)
     }
+
+    @Test
+    fun repeated_permission_grant_does_not_rescan() = runTest(dispatcher) {
+        val model = vm(MutableStateFlow(emptyList()))
+        model.onPermissionResult(granted = true)
+        advanceUntilIdle()
+        model.onPermissionResult(granted = true)
+        advanceUntilIdle()
+        assertEquals(1, refreshCount)
+    }
+
+    @Test
+    fun flow_error_becomes_error_state_not_empty_library() = runTest(dispatcher) {
+        val failing = kotlinx.coroutines.flow.flow<List<com.mplayer.local.data.db.TrackEntity>> {
+            throw RuntimeException("db down")
+        }
+        val model = LibraryViewModel(tracksFlow = failing, refresh = { refreshCount++ })
+        model.onPermissionResult(granted = true)
+        advanceUntilIdle()
+        assertTrue(model.state.value is LibraryUiState.Error)
+    }
 }
