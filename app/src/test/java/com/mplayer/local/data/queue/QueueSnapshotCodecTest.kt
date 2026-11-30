@@ -14,9 +14,19 @@ class QueueSnapshotCodecTest {
             positionMs = 84_000,
             repeatMode = 1,
             shuffleOn = true,
+            titles = listOf("a", "b", "c"),
+            artists = listOf("x", null, "z"),
         )
         val decoded = QueueSnapshotCodec.decode(QueueSnapshotCodec.encode(snapshot))
         assertEquals(snapshot, decoded)
+    }
+
+    @Test
+    fun legacy_payload_without_metadata_decodes() {
+        // 旧版本 payload(无 titles/artists)双向兼容
+        val legacy = """{"trackUris":["u://1"],"currentIndex":0,"positionMs":0,"repeatMode":0,"shuffleOn":false}"""
+        val decoded = QueueSnapshotCodec.decode(legacy)
+        assertEquals(QueueSnapshot(listOf("u://1"), 0, 0, 0, false), decoded)
     }
 
     @Test

@@ -11,6 +11,9 @@ data class QueueSnapshot(
     val positionMs: Long,
     val repeatMode: Int,
     val shuffleOn: Boolean,
+    // 与 trackUris 等长;默认空列表保持旧 payload 双向兼容(终端评审 I2)
+    val titles: List<String?> = emptyList(),
+    val artists: List<String?> = emptyList(),
 )
 
 object QueueSnapshotCodec {

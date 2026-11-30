@@ -4,6 +4,7 @@ import android.content.Intent
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.session.MediaSession
@@ -14,6 +15,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * 播放前台服务(设计 F2):媒体通知、蓝牙 AVRCP、音频焦点、
@@ -51,18 +53,39 @@ class PlaybackService : MediaSessionService() {
     }
 
     private suspend fun restoreQueue(player: Player) {
+        // 守卫(评审 I6):用户已先点歌/controller 已介入时放弃恢复,避免旧快照顶掉新队列
+        if (player.playbackState != Player.STATE_IDLE || player.mediaItemCount > 0) return
+
         val entity = runCatching {
             ServiceLocator.database(this).queueSnapshotDao().load()
         }.getOrNull() ?: return
         val snapshot = QueueSnapshotCodec.decode(entity.payload) ?: return
-        val restored = QueueRestore.restore(snapshot, AndroidUriReadable(this)) ?: return
 
-        val items = restored.trackUris.map { MediaItem.fromUri(it) }
-        player.repeatMode = restored.repeatMode
-        player.shuffleModeEnabled = restored.shuffleOn
-        player.setMediaItems(items, restored.currentIndex, restored.positionMs)
-        player.prepare()
-        // 不调用 play():保持暂停态,等用户点击恢复(设计 F2)
+        // uri 探测为磁盘 I/O,切 IO 线程(评审 I7);player 变更回 Main
+        val restored = withContext(Dispatchers.IO) {
+            QueueRestore.restore(snapshot, AndroidUriReadable(this@PlaybackService))
+        } ?: return
+
+        val items = restored.trackUris.mapIndexed { i, uri ->
+            MediaItem.Builder()
+                .setUri(uri)
+                .setMediaMetadata(
+                    MediaMetadata.Builder()
+                        .setTitle(restored.titles.getOrNull(i))
+                        .setArtist(restored.artists.getOrNull(i))
+                        .build(),
+                )
+                .build()
+        }
+        withContext(Dispatchers.Main) {
+            // 回 Main 后再查一次:探测期间用户可能已点歌(I6)
+            if (player.playbackState != Player.STATE_IDLE || player.mediaItemCount > 0) return@withContext
+            player.repeatMode = restored.repeatMode
+            player.shuffleModeEnabled = restored.shuffleOn
+            player.setMediaItems(items, restored.currentIndex, restored.positionMs)
+            player.prepare()
+            // 不调用 play():保持暂停态,等用户点击恢复(设计 F2)
+        }
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? =
@@ -71,16 +94,21 @@ class PlaybackService : MediaSessionService() {
     override fun onTaskRemoved(rootIntent: Intent?) {
         val player = mediaSession?.player
         if (player == null || !player.playWhenReady || player.mediaItemCount == 0) {
-            queuePersistence?.snapshotNow()
+            persistSnapshotBestEffort()
             stopSelf()
         }
     }
 
+    /** 同步读(此刻 player 未释放)+ 异步落库(评审 I5)。 */
+    private fun persistSnapshotBestEffort() {
+        val persistence = queuePersistence ?: return
+        val snapshot = persistence.captureSnapshot() ?: return
+        serviceScope.launch { runCatching { persistence.saveSnapshot(snapshot) } }
+    }
+
     override fun onDestroy() {
-        queuePersistence?.run {
-            snapshotNow()
-            release()
-        }
+        persistSnapshotBestEffort()
+        queuePersistence?.release()
         queuePersistence = null
         mediaSession?.run {
             player.release()

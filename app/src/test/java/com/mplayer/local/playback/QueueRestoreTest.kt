@@ -35,6 +35,30 @@ class QueueRestoreTest {
     }
 
     @Test
+    fun index_maps_back_when_bad_items_before_index() {
+        // [A(死),B,C,D] index=3(D)→ good=[B,C,D],应恢复到 D(index 2)而非 C
+        val restored = QueueRestore.restore(
+            snapshot(listOf("u://dead", "u://ok-1", "u://ok-2", "u://ok-3"), index = 3),
+            onlyOkReadable,
+        )
+        assertTrue(restored != null)
+        assertEquals(listOf("u://ok-1", "u://ok-2", "u://ok-3"), restored!!.trackUris)
+        assertEquals(2, restored.currentIndex)
+    }
+
+    @Test
+    fun index_unchanged_when_bad_items_after_index() {
+        // [A,B,C(死),D] index=1(B)→ good=[A,B,D],B 位置不变
+        val restored = QueueRestore.restore(
+            snapshot(listOf("u://ok-1", "u://ok-2", "u://dead", "u://ok-3"), index = 1),
+            onlyOkReadable,
+        )
+        assertTrue(restored != null)
+        assertEquals(listOf("u://ok-1", "u://ok-2", "u://ok-3"), restored!!.trackUris)
+        assertEquals(1, restored.currentIndex)
+    }
+
+    @Test
     fun bad_uris_are_silently_removed() {
         val restored = QueueRestore.restore(
             snapshot(listOf("u://ok-1", "u://dead", "u://ok-2"), index = 0),

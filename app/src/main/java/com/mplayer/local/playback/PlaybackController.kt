@@ -22,6 +22,7 @@ data class PlaybackUiState(
     val durationMs: Long = 0,
     val title: String? = null,
     val artist: String? = null,
+    val queueSize: Int = 0,
 )
 
 /**
@@ -47,6 +48,8 @@ class PlaybackController(context: Context) {
         return suspendCancellableCoroutine { cont ->
             val token = SessionToken(appContext, ComponentName(appContext, PlaybackService::class.java))
             val future = MediaController.Builder(appContext, token).buildAsync()
+            // 等待期间协程被取消(快速进出 Activity)时释放未完成的 future,防泄漏(评审 minor 4)
+            cont.invokeOnCancellation { MediaController.releaseFuture(future) }
             future.addListener({
                 runCatching { future.get() }
                     .onSuccess { c ->
@@ -103,6 +106,7 @@ class PlaybackController(context: Context) {
             durationMs = player.duration.coerceAtLeast(0),
             title = item?.mediaMetadata?.title?.toString(),
             artist = item?.mediaMetadata?.artist?.toString(),
+            queueSize = player.mediaItemCount,
         )
     }
 }

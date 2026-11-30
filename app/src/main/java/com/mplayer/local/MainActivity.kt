@@ -33,6 +33,7 @@ class MainActivity : ComponentActivity() {
                         currentTitle = playback.title,
                         currentArtist = playback.artist,
                         isPlaying = playback.isPlaying,
+                        queueSize = playback.queueSize,
                         onPlayTrack = { tracks, index -> controller.playTracks(tracks, index) },
                         onTogglePlayPause = { controller.togglePlayPause() },
                     )
