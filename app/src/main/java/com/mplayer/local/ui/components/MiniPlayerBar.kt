@@ -19,13 +19,14 @@ import com.mplayer.local.ui.theme.MplayerType
 private val playGlyph = "▶\uFE0E"
 private val pauseGlyph = "⏸\uFE0E"
 
-/** 迷你播放条(设计草图①底部;本期占位按钮,Task 7 接线)。 */
+/** 迷你播放条(设计草图①底部);整条点击进入播放页,右侧按钮播放/暂停。 */
 @Composable
 fun MiniPlayerBar(
     title: String,
     artist: String?,
     isPlaying: Boolean,
     onTogglePlayPause: () -> Unit,
+    onOpen: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val c = MplayerTheme.colors
@@ -34,6 +35,7 @@ fun MiniPlayerBar(
             Modifier
                 .fillMaxWidth()
                 .height(56.dp)
+                .clickable(onClick = onOpen)
                 .padding(horizontal = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {

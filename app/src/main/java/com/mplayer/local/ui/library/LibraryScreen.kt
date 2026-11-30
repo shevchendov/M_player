@@ -67,6 +67,7 @@ fun LibraryScreen(
     queueSize: Int = 0,
     onPlayTrack: (List<TrackEntity>, Int) -> Unit = { _, _ -> },
     onTogglePlayPause: () -> Unit = {},
+    onOpenNowPlaying: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val model: LibraryViewModel = viewModel(initializer = {
@@ -163,6 +164,7 @@ fun LibraryScreen(
                 artist = currentArtist,
                 isPlaying = isPlaying,
                 onTogglePlayPause = onTogglePlayPause,
+                onOpen = onOpenNowPlaying,
                 modifier = Modifier.align(Alignment.BottomCenter),
             )
         }
