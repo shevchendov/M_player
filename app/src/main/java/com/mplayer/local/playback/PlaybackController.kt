@@ -4,10 +4,12 @@ import android.content.ComponentName
 import android.content.Context
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.Metadata
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.mplayer.local.data.db.TrackEntity
+import com.mplayer.local.lyrics.EmbeddedLyricsReader
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -37,9 +39,21 @@ class PlaybackController(context: Context) {
     private val _state = MutableStateFlow(PlaybackUiState())
     val state: StateFlow<PlaybackUiState> = _state.asStateFlow()
 
+    /** 当前曲目的内嵌歌词(spec F3;换曲先清空,由 onMetadata 重新填充)。 */
+    private val _embeddedLyrics = MutableStateFlow<String?>(null)
+    val embeddedLyrics: StateFlow<String?> = _embeddedLyrics.asStateFlow()
+
     private val listener = object : Player.Listener {
         override fun onEvents(player: Player, events: Player.Events) {
             syncState(player)
+        }
+
+        override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            _embeddedLyrics.value = null
+        }
+
+        override fun onMetadata(metadata: Metadata) {
+            _embeddedLyrics.value = EmbeddedLyricsReader.extract(metadata)
         }
     }
 

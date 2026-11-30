@@ -75,7 +75,8 @@ object LrcParser {
         return sorted.subList(first, last + 1)
     }
 
-    private fun decode(raw: ByteArray): String {
+    /** 字节层解码:UTF-8 严格校验失败按 GBK(LyricsResolver 复用)。 */
+    fun decode(raw: ByteArray): String {
         return try {
             Charsets.UTF_8.newDecoder()
                 .onMalformedInput(CodingErrorAction.REPORT)
