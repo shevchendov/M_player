@@ -1,7 +1,5 @@
 package com.mplayer.local.ui.nowplaying
 
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -26,6 +24,7 @@ import com.mplayer.local.lyrics.Lyrics
 import com.mplayer.local.lyrics.LyricsResolver
 import com.mplayer.local.playback.PlaybackController
 import com.mplayer.local.playback.PlaybackUiState
+import com.mplayer.local.ui.components.TapText
 import com.mplayer.local.ui.components.formatTime
 import com.mplayer.local.ui.components.progressFraction
 import com.mplayer.local.ui.theme.MplayerTheme
@@ -72,30 +71,24 @@ fun NowPlayingScreen(
         Modifier.fillMaxSize().padding(16.dp),
         verticalArrangement = Arrangement.SpaceBetween,
     ) {
-        // 顶栏:返回 + 队列编辑入口(Task 9 接线)
+        // 顶栏:返回 + 队列编辑入口(Task 9 接线);48dp 热区,无水波纹风格
         Row(
             Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Text(
+            TapText(
                 text = "←",
                 style = MplayerType.screenTitle,
                 color = c.ink,
-                modifier = Modifier.clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                    onClick = onBack,
-                ),
+                onClick = onBack,
+                indication = null,
             )
-            Text(
+            TapText(
                 text = "≡",
                 style = MplayerType.screenTitle,
                 color = c.ink,
-                modifier = Modifier.clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                    onClick = onOpenQueue,
-                ),
+                onClick = onOpenQueue,
+                indication = null,
             )
         }
 
@@ -158,42 +151,34 @@ fun NowPlayingScreen(
                 )
             }
 
-            // 控制:⏮ ⏸/▶ ⏭(纯文字字形)
+            // 控制:⏮ ⏸/▶ ⏭(纯文字字形;48dp 热区 + 16dp 间距 ≥ 8dp 规范)
             Row(
                 Modifier.fillMaxWidth().padding(top = 16.dp),
                 horizontalArrangement = Arrangement.Center,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
+                TapText(
                     text = "⏮",
                     style = MplayerType.screenTitle,
                     color = c.ink,
-                    modifier = Modifier
-                        .padding(end = 40.dp)
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                        ) { controller.previous() },
+                    onClick = { controller.previous() },
+                    modifier = Modifier.padding(end = 16.dp),
+                    indication = null,
                 )
-                Text(
+                TapText(
                     text = if (state.isPlaying) "⏸" else "▶",
                     style = MplayerType.screenTitle,
                     color = c.ink,
-                    modifier = Modifier
-                        .padding(end = 40.dp)
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                        ) { controller.togglePlayPause() },
+                    onClick = { controller.togglePlayPause() },
+                    modifier = Modifier.padding(end = 16.dp),
+                    indication = null,
                 )
-                Text(
+                TapText(
                     text = "⏭",
                     style = MplayerType.screenTitle,
                     color = c.ink,
-                    modifier = Modifier.clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                    ) { controller.next() },
+                    onClick = { controller.next() },
+                    indication = null,
                 )
             }
         }

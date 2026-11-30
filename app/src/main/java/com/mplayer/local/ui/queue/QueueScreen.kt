@@ -1,7 +1,6 @@
 package com.mplayer.local.ui.queue
 
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -23,6 +22,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mplayer.local.playback.QueueItemUi
 import com.mplayer.local.playback.QueueOps
+import com.mplayer.local.ui.components.TapText
 import com.mplayer.local.ui.theme.HorizontalRule
 import com.mplayer.local.ui.theme.MplayerTheme
 import com.mplayer.local.ui.theme.MplayerType
@@ -58,13 +58,11 @@ fun QueueScreen(
             Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(
+            TapText(
                 text = "←",
                 style = MplayerType.screenTitle,
                 color = c.ink,
-                modifier = Modifier
-                    .padding(end = 16.dp)
-                    .clickable(onClick = onBack),
+                onClick = onBack,
             )
             Text(
                 text = "QUEUE ${items.size}",
@@ -73,11 +71,11 @@ fun QueueScreen(
                 modifier = Modifier.weight(1f),
             )
             if (items.isNotEmpty()) {
-                Text(
+                TapText(
                     text = if (confirmClear) "[确认清空?]" else "[清空队列]",
                     style = MplayerType.sectionTab,
                     color = c.ink,
-                    modifier = Modifier.clickable {
+                    onClick = {
                         if (confirmClear) {
                             model.clear()
                             confirmClear = false
@@ -159,30 +157,29 @@ private fun QueueRow(
             )
         }
         if (item.index > 0) {
-            Text(
+            // ↑↓:48dp 热区(真机反馈:小字形难点、误触整行跳播);方块间 12dp ≥ 8dp 规范
+            TapText(
                 text = "↑",
                 style = MplayerType.sectionTab,
                 color = c.ink,
-                modifier = Modifier
-                    .padding(end = 12.dp)
-                    .clickable(onClick = onUp),
+                onClick = onUp,
+                modifier = Modifier.padding(end = 12.dp),
             )
         }
         if (!isLast) {
-            Text(
+            TapText(
                 text = "↓",
                 style = MplayerType.sectionTab,
                 color = c.ink,
-                modifier = Modifier
-                    .padding(end = 12.dp)
-                    .clickable(onClick = onDown),
+                onClick = onDown,
+                modifier = Modifier.padding(end = 12.dp),
             )
         }
-        Text(
+        TapText(
             text = "[移除]",
             style = MplayerType.sectionTab,
             color = c.inkDim,
-            modifier = Modifier.clickable(onClick = onRemove),
+            onClick = onRemove,
         )
     }
 }

@@ -22,6 +22,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mplayer.local.data.db.PlaylistEntity
+import com.mplayer.local.ui.components.BottomListPadding
+import com.mplayer.local.ui.components.TapText
 import com.mplayer.local.ui.theme.HorizontalRule
 import com.mplayer.local.ui.theme.MplayerTheme
 import com.mplayer.local.ui.theme.MplayerType
@@ -70,22 +72,23 @@ fun PlaylistsScreen(
             )
         }
         Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
-            Text(
+            TapText(
                 text = "[+空列表]",
                 style = MplayerType.sectionTab,
                 color = c.ink,
-                modifier = Modifier
-                    .padding(end = 24.dp)
-                    .clickable(enabled = newName.isNotBlank()) {
-                        model.createEmptyAsync(newName.trim()) { onOpenPlaylist(it) }
-                        newName = ""
-                    },
+                enabled = newName.isNotBlank(),
+                onClick = {
+                    model.createEmptyAsync(newName.trim()) { onOpenPlaylist(it) }
+                    newName = ""
+                },
+                modifier = Modifier.padding(end = 24.dp),
             )
-            Text(
+            TapText(
                 text = "[全部加入]",
                 style = MplayerType.sectionTab,
                 color = c.ink,
-                modifier = Modifier.clickable(enabled = newName.isNotBlank()) {
+                enabled = newName.isNotBlank(),
+                onClick = {
                     model.createWithAllTracksAsync(newName.trim()) { onOpenPlaylist(it) }
                     newName = ""
                 },
@@ -99,7 +102,7 @@ fun PlaylistsScreen(
         } else {
             LazyColumn(
                 Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(bottom = 72.dp),
+                contentPadding = PaddingValues(bottom = BottomListPadding),
             ) {
                 items(playlists, key = { it.id }) { pl ->
                     HorizontalRule()
@@ -149,7 +152,8 @@ private fun PlaylistRow(
         Modifier
             .fillMaxWidth()
             .clickable(onClick = onOpen)
-            .padding(horizontal = 16.dp, vertical = 12.dp),
+            // vertical 16dp:整行热区 ≥48dp(移动端标准)
+            .padding(horizontal = 16.dp, vertical = 16.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
@@ -158,17 +162,18 @@ private fun PlaylistRow(
             color = c.ink,
             modifier = Modifier.weight(1f),
         )
-        Text(
+        TapText(
             text = "[改名]",
             style = MplayerType.sectionTab,
             color = c.inkDim,
-            modifier = Modifier.padding(end = 16.dp).clickable(onClick = onRename),
+            onClick = onRename,
+            modifier = Modifier.padding(end = 16.dp),
         )
-        Text(
+        TapText(
             text = if (confirmDelete) "[确认删除?]" else "[删除]",
             style = MplayerType.sectionTab,
             color = c.inkDim,
-            modifier = Modifier.clickable(onClick = onDelete),
+            onClick = onDelete,
         )
     }
 }
@@ -195,11 +200,12 @@ private fun PlaylistRenameRow(initial: String, onDone: (String) -> Unit) {
             ),
             modifier = Modifier.weight(1f),
         )
-        Text(
+        TapText(
             text = "[确定]",
             style = MplayerType.sectionTab,
             color = c.ink,
-            modifier = Modifier.padding(start = 12.dp).clickable { onDone(value) },
+            onClick = { onDone(value) },
+            modifier = Modifier.padding(start = 12.dp),
         )
     }
 }

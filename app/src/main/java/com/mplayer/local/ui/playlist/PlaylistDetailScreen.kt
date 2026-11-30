@@ -1,6 +1,5 @@
 package com.mplayer.local.ui.playlist
 
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -18,6 +17,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mplayer.local.data.db.TrackEntity
+import com.mplayer.local.ui.components.BottomListPadding
+import com.mplayer.local.ui.components.TapText
 import com.mplayer.local.ui.components.TrackRow
 import com.mplayer.local.ui.theme.HorizontalRule
 import com.mplayer.local.ui.theme.MplayerTheme
@@ -48,13 +49,11 @@ fun PlaylistDetailScreen(
             Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(
+            TapText(
                 text = "←",
                 style = MplayerType.screenTitle,
                 color = c.ink,
-                modifier = Modifier
-                    .padding(end = 16.dp)
-                    .clickable(onClick = onBack),
+                onClick = onBack,
             )
             Text(
                 text = playlistName,
@@ -62,11 +61,11 @@ fun PlaylistDetailScreen(
                 color = c.ink,
                 modifier = Modifier.weight(1f),
             )
-            Text(
+            TapText(
                 text = "[加入队列]",
                 style = MplayerType.sectionTab,
                 color = c.ink,
-                modifier = Modifier.clickable {
+                onClick = {
                     scope.launch { model.enqueue(playlistId) }
                 },
             )
@@ -84,17 +83,17 @@ fun PlaylistDetailScreen(
         } else {
             LazyColumn(
                 Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(bottom = 24.dp),
+                // 详情页有迷你条悬浮:底部留白统一引用共享常量
+                contentPadding = PaddingValues(bottom = BottomListPadding),
             ) {
                 itemsIndexed(rows) { i, (entry, track) ->
                     TrackRow(i, track, onClick = { onPlayTrack(tracks, i) }) {
-                        Text(
+                        TapText(
                             text = "[移出]",
                             style = MplayerType.sectionTab,
                             color = c.inkDim,
-                            modifier = Modifier
-                                .padding(start = 12.dp)
-                                .clickable { model.removeEntry(playlistId, entry.entry.trackId) },
+                            onClick = { model.removeEntry(playlistId, entry.entry.trackId) },
+                            modifier = Modifier.padding(start = 12.dp),
                         )
                     }
                     HorizontalRule()

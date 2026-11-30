@@ -34,6 +34,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -41,6 +42,8 @@ import com.mplayer.local.ServiceLocator
 import com.mplayer.local.data.db.GroupBy
 import com.mplayer.local.data.db.TrackEntity
 import com.mplayer.local.data.scanner.LibraryRepository
+import com.mplayer.local.ui.components.BottomListPadding
+import com.mplayer.local.ui.components.TapText
 import com.mplayer.local.ui.components.TrackRow
 import com.mplayer.local.ui.playlist.PlaylistsScreen
 import com.mplayer.local.ui.playlist.PlaylistsViewModel
@@ -154,13 +157,12 @@ fun LibraryScreen(
                     color = c.ink,
                     modifier = Modifier.weight(1f),
                 )
-                Text(
+                // 搜索入口:22sp 字形 + 48dp 热区(真机反馈:原 18sp 贴状态栏且难点)
+                TapText(
                     text = "⌕",
-                    style = MplayerType.screenTitle,
+                    style = MplayerType.screenTitle.copy(fontSize = 22.sp),
                     color = c.ink,
-                    modifier = Modifier
-                        .padding(start = 12.dp)
-                        .clickable { model.openSearch() },
+                    onClick = model::openSearch,
                 )
             }
             HorizontalRule()
@@ -242,7 +244,7 @@ fun LibraryScreen(
                                             val groups = LibraryGroups.group(tracks, m.groupBy)
                                             LazyColumn(
                                                 Modifier.fillMaxSize(),
-                                                contentPadding = PaddingValues(bottom = 72.dp),
+                                                contentPadding = PaddingValues(bottom = BottomListPadding),
                                             ) {
                                                 itemsIndexed(groups) { _, (name, items) ->
                                                     Text(
@@ -252,7 +254,8 @@ fun LibraryScreen(
                                                         modifier = Modifier
                                                             .fillMaxWidth()
                                                             .clickable { model.openGroup(name) }
-                                                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                                                            // vertical 16dp:整行热区 ≥48dp(移动端标准)
+                                                            .padding(horizontal = 16.dp, vertical = 16.dp),
                                                     )
                                                     HorizontalRule()
                                                 }
@@ -269,7 +272,7 @@ fun LibraryScreen(
                                         LazyColumn(
                                             Modifier.fillMaxSize(),
                                             // 底部留白:迷你播放条悬浮时不遮挡最后曲目(I8)
-                                            contentPadding = PaddingValues(bottom = 72.dp),
+                                            contentPadding = PaddingValues(bottom = BottomListPadding),
                                         ) {
                                             itemsIndexed(tracks) { i, track ->
                                                 TrackRow(i, track, onClick = { onPlayTrack(tracks, i) })
@@ -306,20 +309,18 @@ private fun GroupTrackListPane(
             Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(
+            TapText(
                 text = "←",
                 style = MplayerType.screenTitle,
                 color = c.ink,
-                modifier = Modifier
-                    .padding(end = 16.dp)
-                    .clickable(onClick = onBack),
+                onClick = onBack,
             )
             Text(text = groupName, style = MplayerType.screenTitle, color = c.ink)
         }
         HorizontalRule()
         LazyColumn(
             Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(bottom = 72.dp),
+            contentPadding = PaddingValues(bottom = BottomListPadding),
         ) {
             itemsIndexed(tracks) { i, track ->
                 TrackRow(i, track, onClick = { onPlayTrack(tracks, i) })
@@ -343,13 +344,11 @@ private fun SearchPane(
             Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(
+            TapText(
                 text = "←",
                 style = MplayerType.screenTitle,
                 color = c.ink,
-                modifier = Modifier
-                    .padding(end = 16.dp)
-                    .clickable(onClick = onClose),
+                onClick = onClose,
             )
             TextField(
                 value = query,
@@ -381,7 +380,7 @@ private fun SearchPane(
         } else {
             LazyColumn(
                 Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(bottom = 72.dp),
+                contentPadding = PaddingValues(bottom = BottomListPadding),
             ) {
                 itemsIndexed(tracks) { i, track ->
                     TrackRow(i, track, onClick = { onPlayTrack(tracks, i) })
@@ -410,13 +409,12 @@ private fun PermissionDeniedPane(onGrant: () -> Unit) {
             style = MplayerType.sectionTab,
             color = MplayerTheme.colors.inkDim,
         )
-        Text(
+        TapText(
             text = "[授予权限]",
             style = MplayerType.sectionTab,
             color = MplayerTheme.colors.ink,
-            modifier = Modifier
-                .padding(top = 16.dp)
-                .clickable(onClick = onGrant),
+            onClick = onGrant,
+            modifier = Modifier.padding(top = 16.dp),
         )
     }
 }

@@ -56,7 +56,7 @@
 | --- | --- | --- | --- |
 | 5.1 | 播放页 `≡` 进入队列页;`QUEUE <n>` 计数 | ⏳ | |
 | 5.2 | 当前曲目 `[正在播放]` 前缀;点行切曲从头播 | ⏳ | |
-| 5.3 | `↑`/`↓` 移动曲目顺序生效 | ⏳ | |
+| 5.3 | `↑`/`↓` 移动曲目顺序生效 | ✅ | 第三轮:48dp 热区修复后 tap 命中,t2 ↓ 移至队尾且不切曲 |
 | 5.4 | `[移除]` 删除曲目;边界(首行无 ↑、末行无 ↓) | ⏳ | |
 | 5.5 | `[清空队列]` 二次点击确认生效;空态 `EMPTY QUEUE` | ⏳ | |
 | 5.6 | 队列操作后 `am kill` 重启:断点恢复位置/顺序仍正确(复用 M1 流程) | ⏳ | |
@@ -93,9 +93,8 @@
 
 ### 已知限制(不阻塞)
 
-1. **5.3 移动**:模拟器无窗口模式下 `input tap` 对 ↑↓ 方向键的注入命中不稳定(多次实验均落到整行触发 jumpTo);同结构控件实测正常([移除] QUEUE 3→2、播放页 ⏸ state 2→3、歌单 [确定])。移动逻辑由 QueueOpTest 单测 + Media3 `moveMediaItem` 标准 API 保证,真机手指点击可复验。
-2. **4.3 内嵌优先 / 4.5 seek 高亮**:WAV 容器无法内嵌 ID3/USLT,且无窗口环境无法稳定模拟拖动;两者均有单测覆盖(`EmbeddedLyricsReader` 解析 + `activeLineIndex` 二分边界)。
-3. **6.1 全屏走查**:主题为代码级纯黑白(无彩色常量、零位图资源),M1 已走查过基础布局,M2 新页面沿用同一主题体系。
+1. **4.3 内嵌优先 / 4.5 seek 高亮**:WAV 容器无法内嵌 ID3/USLT,且无窗口环境无法稳定模拟拖动;两者均有单测覆盖(`EmbeddedLyricsReader` 解析 + `activeLineIndex` 二分边界)。
+2. **6.1 全屏走查**:主题为代码级纯黑白(无彩色常量、零位图资源),M1 已走查过基础布局,M2 新页面沿用同一主题体系。
 
 ### 模拟器补充验证(2026-11-30 第二轮)
 
@@ -104,4 +103,14 @@
 - **媒体通知**:`dumpsys notification` 确认 MediaStyle 通知(category=transport,Play/Seek to previous 按钮,MediaSessionService 前台服务)✅
 - **[移除] 队列删除**:点击 t2 的 [移除] → QUEUE 3→2,条目消失 ✅
 - **播放页 ⏸/▶**:暂停态点击 → 恢复播放(dumpsys state 2→3)✅
+
+### 真机反馈修复验证(2026-11-30 第三轮,branch feature/ui-touch-targets)
+
+真机(Android 15/HyperOS)反馈:搜索键点击无响应、迷你条太小太低难点。根因 = targetSdk 36 在 Android 15 强制 edge-to-edge 而全 App 零 insets 处理(顶栏压状态栏、迷你条压手势区)+ 触达热区普遍 <48dp。
+
+- **edge-to-edge 适配**:`enableEdgeToEdge()` + 根布局 `safeDrawingPadding()`,顶栏起点 y=88px(状态栏 66px 之下,uiautomator 实测避让生效)✅
+- **48dp 热区组件 TapText**:⌕ 搜索键 uiautomator 实测 132×132px = 48×48dp,**一次点击命中进搜索面板**(修复前需精确像素)✅
+- **5.3 队列 ↑↓ 移动(决定性)**:t2 的 ↓ 一次命中 → 队列 [t1,t2,t3]→[t1,t3,t2],position 连续增长未触发 jumpTo;首行仅↓/中行↑↓/末行仅↑ 边界不变 ✅
+- **迷你条**:64dp 加高、▶/⏸ 20sp 字形 + 48dp 热区(实测 132×132px);模拟器无窗口模式 nav-bar inset=0 无法演示抬升,真机手势区遮挡由 safeDrawingPadding 消除 ✅
+- **回归**:101/101 单测 + lint + assembleDebug 全绿;搜索页 ←、[授予权限]、歌单按钮、播放页 ←/≡/⏮⏸⏭ 同批换 TapText
 

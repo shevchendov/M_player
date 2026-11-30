@@ -4,9 +4,11 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -33,6 +35,10 @@ import java.io.File
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Android 15+(targetSdk 36)强制 edge-to-edge:显式启用统一各版本行为,
+        // 状态栏/手势区露出纸色背景,内容经 safeDrawingPadding 落入安全区
+        // (真机反馈修复:顶栏搜索键压在状态栏下点不到、迷你条压在手势区难点)
+        enableEdgeToEdge()
         setContent {
             MplayerTheme {
                 // 终审 I2:Navigator 升级 ViewModel、Controller 进程级单例,旋转/深浅色切换后栈与状态不丢
@@ -85,7 +91,8 @@ class MainActivity : ComponentActivity() {
                         ?.let { track -> track.dataPath?.let { dp -> dp to track.title } }
                 }
 
-                Box(Modifier.fillMaxSize().background(MplayerTheme.colors.paper)) {
+                // background 在 safeDrawingPadding 之前:系统栏区域铺纸色,内容整体避让状态栏/手势区/刘海
+                Box(Modifier.fillMaxSize().background(MplayerTheme.colors.paper).safeDrawingPadding()) {
                     when (route) {
                         Route.Library -> LibraryScreen(
                             onPlayTrack = { tracks, index -> controller.playTracks(tracks, index) },
