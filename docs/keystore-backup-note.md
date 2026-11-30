@@ -22,6 +22,9 @@ keystore/PASSWORD.txt            (storepass 与 keypass 相同,见此文件)
 
 建议位置(任选,最好两处):密码管理器附件 / 加密 U 盘 / 个人网盘私密目录。
 
+> **当前备份状态(2026-11-30)**:已按用户要求在本项目内留存副本 `backup/`(同名两文件,已被 `.gitignore` 的 `/backup/` 忽略,**不会进 git**)。
+> 提醒:`backup/` 与 `keystore/` 都在这台机器、同一个磁盘上——误删/磁盘故障会一起丢失。有条件时仍建议再放一份到本机之外(U 盘/网盘)。
+
 ## 使用时机
 
 M5(release 构建)时在 `app/build.gradle.kts` 配置 release signing,用本密钥签名。

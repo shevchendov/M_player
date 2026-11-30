@@ -11,3 +11,4 @@ build/
 *.keystore
 /keystore/
 /local.properties
+/backup/
