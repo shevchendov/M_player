@@ -93,6 +93,15 @@
 
 ### 已知限制(不阻塞)
 
-1. **5.3 移动**:无窗口模拟器 `input tap` 对小号方向键 Text 的命中不稳定(两次点击均命中整行触发 jumpTo);移动逻辑由 QueueOpTest 单测 + Media3 `moveMediaItem` 标准 API 保证,真机可复验。
+1. **5.3 移动**:模拟器无窗口模式下 `input tap` 对 ↑↓ 方向键的注入命中不稳定(多次实验均落到整行触发 jumpTo);同结构控件实测正常([移除] QUEUE 3→2、播放页 ⏸ state 2→3、歌单 [确定])。移动逻辑由 QueueOpTest 单测 + Media3 `moveMediaItem` 标准 API 保证,真机手指点击可复验。
 2. **4.3 内嵌优先 / 4.5 seek 高亮**:WAV 容器无法内嵌 ID3/USLT,且无窗口环境无法稳定模拟拖动;两者均有单测覆盖(`EmbeddedLyricsReader` 解析 + `activeLineIndex` 二分边界)。
-3. **6.1/6.2 全屏走查**:主题为代码级纯黑白(无彩色常量、零位图资源),M1 已走查过基础布局,M2 新页面沿用同一主题体系。
+3. **6.1 全屏走查**:主题为代码级纯黑白(无彩色常量、零位图资源),M1 已走查过基础布局,M2 新页面沿用同一主题体系。
+
+### 模拟器补充验证(2026-11-30 第二轮)
+
+- **I2 旋转保留**:`user_rotation=1` 强制横屏 → 仍在播放页(路由栈不重置),进度 00:26 保留 ✅
+- **I2 深浅色重建**:`cmd uimode night yes` → Activity 重建后仍在播放页(VM 存活),无崩溃 ✅
+- **媒体通知**:`dumpsys notification` 确认 MediaStyle 通知(category=transport,Play/Seek to previous 按钮,MediaSessionService 前台服务)✅
+- **[移除] 队列删除**:点击 t2 的 [移除] → QUEUE 3→2,条目消失 ✅
+- **播放页 ⏸/▶**:暂停态点击 → 恢复播放(dumpsys state 2→3)✅
+
