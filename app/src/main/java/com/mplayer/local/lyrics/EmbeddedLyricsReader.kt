@@ -4,6 +4,7 @@ import androidx.media3.common.Metadata
 import androidx.media3.extractor.metadata.id3.BinaryFrame
 import androidx.media3.extractor.metadata.id3.TextInformationFrame
 import androidx.media3.extractor.metadata.vorbis.VorbisComment
+import androidx.media3.common.util.UnstableApi
 import java.nio.ByteBuffer
 import java.nio.charset.CharacterCodingException
 import java.nio.charset.CodingErrorAction
@@ -14,6 +15,7 @@ import java.nio.charset.CodingErrorAction
  * - ID3 `TXXX`(TextInformationFrame):description == "LYRICS";
  * - VorbisComment:键 == "LYRICS"(FLAC/OGG)。
  */
+@androidx.annotation.OptIn(UnstableApi::class)
 object EmbeddedLyricsReader {
 
     private const val VORBIS_LYRICS_KEY = "LYRICS"

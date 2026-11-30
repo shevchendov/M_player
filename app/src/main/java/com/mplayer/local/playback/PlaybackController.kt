@@ -103,11 +103,13 @@ class PlaybackController(context: Context) : QueueOps {
             _embeddedLyrics.value = null
         }
 
+        @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
         override fun onMetadata(metadata: Metadata) {
             _embeddedLyrics.value = EmbeddedLyricsReader.extract(metadata)
         }
     }
 
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     private fun rebuildQueue(player: Player) {
         _queueItems.value = buildQueueItems(
             count = player.mediaItemCount,
