@@ -39,6 +39,9 @@ fun PlaylistsScreen(
     val playlists by model.playlists.collectAsStateWithLifecycle(initialValue = emptyList())
     val c = MplayerTheme.colors
 
+    // 删除二次确认(终审 M7):第一次点击变 [确认删除?],再点才真删
+    var confirmDeleteId by remember { mutableStateOf<Long?>(null) }
+
     var newName by remember { mutableStateOf("") }
     var editingId by remember { mutableStateOf<Long?>(null) }
     var editName by remember { mutableStateOf("") }
@@ -111,12 +114,20 @@ fun PlaylistsScreen(
                     } else {
                         PlaylistRow(
                             playlist = pl,
+                            confirmDelete = confirmDeleteId == pl.id,
                             onOpen = { onOpenPlaylist(pl.id) },
                             onRename = {
                                 editName = pl.name
                                 editingId = pl.id
                             },
-                            onDelete = { model.delete(pl.id) },
+                            onDelete = {
+                                if (confirmDeleteId == pl.id) {
+                                    model.delete(pl.id)
+                                    confirmDeleteId = null
+                                } else {
+                                    confirmDeleteId = pl.id
+                                }
+                            },
                         )
                     }
                 }
@@ -128,6 +139,7 @@ fun PlaylistsScreen(
 @Composable
 private fun PlaylistRow(
     playlist: PlaylistEntity,
+    confirmDelete: Boolean,
     onOpen: () -> Unit,
     onRename: () -> Unit,
     onDelete: () -> Unit,
@@ -153,7 +165,7 @@ private fun PlaylistRow(
             modifier = Modifier.padding(end = 16.dp).clickable(onClick = onRename),
         )
         Text(
-            text = "[删除]",
+            text = if (confirmDelete) "[确认删除?]" else "[删除]",
             style = MplayerType.sectionTab,
             color = c.inkDim,
             modifier = Modifier.clickable(onClick = onDelete),

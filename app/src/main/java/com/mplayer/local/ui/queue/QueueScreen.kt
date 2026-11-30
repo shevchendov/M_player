@@ -99,11 +99,17 @@ fun QueueScreen(
                 Text(text = "EMPTY QUEUE", style = MplayerType.sectionTab, color = c.inkDim)
             }
         } else {
+            // 稳定 key(终审 M1):uri + 该 uri 的出现序次;同曲重复入队也不冲突,
+            // move/remove 后同 uri 条目身份近似保持(规避 index-key 丢失动画的问题)
+            val keyOf: (QueueItemUi) -> String = { item ->
+                val occurrence = items.take(item.index + 1).count { it.uri == item.uri }
+                "${item.uri ?: "no-uri"}#$occurrence"
+            }
             LazyColumn(
                 Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(bottom = 24.dp),
             ) {
-                items(items, key = { "${it.index}-${it.title}" }) { item ->
+                items(items, key = keyOf) { item ->
                     QueueRow(
                         item = item,
                         isLast = item.index == items.lastIndex,

@@ -39,7 +39,9 @@ fun PlaylistDetailScreen(
     val entries by model.entriesWithTracks(playlistId).collectAsStateWithLifecycle(initialValue = emptyList())
     val scope = rememberCoroutineScope()
     val c = MplayerTheme.colors
-    val tracks = entries.mapNotNull { it.track }
+    // track 与其 entry 配对后按下标遍历,点播索引与列表严格对齐(终审 M3)
+    val rows = entries.mapNotNull { e -> e.track?.let { t -> e to t } }
+    val tracks = rows.map { it.second }
 
     Column(Modifier.fillMaxSize()) {
         Row(
@@ -71,7 +73,7 @@ fun PlaylistDetailScreen(
         }
         HorizontalRule()
 
-        if (tracks.isEmpty()) {
+        if (rows.isEmpty()) {
             Row(
                 Modifier.fillMaxSize(),
                 horizontalArrangement = androidx.compose.foundation.layout.Arrangement.Center,
@@ -84,8 +86,7 @@ fun PlaylistDetailScreen(
                 Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(bottom = 24.dp),
             ) {
-                itemsIndexed(entries) { i, row ->
-                    val track = row.track ?: return@itemsIndexed
+                itemsIndexed(rows) { i, (entry, track) ->
                     TrackRow(i, track, onClick = { onPlayTrack(tracks, i) }) {
                         Text(
                             text = "[移出]",
@@ -93,7 +94,7 @@ fun PlaylistDetailScreen(
                             color = c.inkDim,
                             modifier = Modifier
                                 .padding(start = 12.dp)
-                                .clickable { model.removeEntry(playlistId, row.entry.trackId) },
+                                .clickable { model.removeEntry(playlistId, entry.entry.trackId) },
                         )
                     }
                     HorizontalRule()

@@ -37,6 +37,16 @@ class LrcParserTest {
     }
 
     @Test
+    fun utf8_bom_is_stripped_first_line_not_lost() {
+        // Windows 记事本导出常带 BOM(终审 I4):首行时间轴必须在行首才能解析
+        val lines = LrcParser.parse("\uFEFF[00:12.00]我乘着卫星穿过大气层\n[00:20.00]B")
+        assertEquals(
+            listOf(LrcLine(12_000, "我乘着卫星穿过大气层"), LrcLine(20_000, "B")),
+            lines,
+        )
+    }
+
+    @Test
     fun gbk_bytes_decode_correctly() {
         val raw = "[00:01.00]我乘着卫星".toByteArray(charset("GBK"))
         val lines = LrcParser.parse(raw)

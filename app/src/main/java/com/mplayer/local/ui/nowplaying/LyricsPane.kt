@@ -7,6 +7,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -58,6 +60,7 @@ fun LyricsPane(lyrics: Lyrics?, positionMs: Long, modifier: Modifier = Modifier)
                 color = c.ink,
                 modifier = Modifier
                     .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()) // 整段降级可滚动,长文本不被裁剪(终审 I5)
                     .padding(16.dp),
             )
 

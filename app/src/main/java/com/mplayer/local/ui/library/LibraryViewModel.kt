@@ -29,6 +29,15 @@ sealed interface Mode {
     data class Search(val q: String) : Mode
 }
 
+/** 库内子级导航状态(终审 I3:随 VM 存活,旋转/进出播放页不丢)。 */
+data class LibraryUiNav(
+    val selectedTab: Int = 0,
+    val showSearch: Boolean = false,
+    val selectedGroup: String? = null,
+) {
+    val subLevelActive: Boolean get() = showSearch || selectedGroup != null
+}
+
 /**
  * 曲库状态机:
  * PermissionDenied → 授权 → Loading → Ready(空库即 Ready(empty),UI 显示 NO TRACKS);
@@ -44,6 +53,9 @@ class LibraryViewModel(
 
     private val _mode = MutableStateFlow<Mode>(Mode.Flat)
     val mode: StateFlow<Mode> = _mode.asStateFlow()
+
+    private val _nav = MutableStateFlow(LibraryUiNav())
+    val nav: StateFlow<LibraryUiNav> = _nav.asStateFlow()
 
     private var started = false
     private var collectJob: Job? = null
@@ -86,6 +98,33 @@ class LibraryViewModel(
         viewModelScope.launch { runCatching { refresh() } }
     }
 
+    // ---- 库内子级导航(终审 I3) ----
+
+    fun setTab(index: Int) {
+        _nav.value = _nav.value.copy(selectedTab = index, selectedGroup = null)
+    }
+
+    fun openSearch() {
+        _nav.value = _nav.value.copy(showSearch = true, selectedGroup = null)
+    }
+
+    fun closeSearch() {
+        _nav.value = _nav.value.copy(showSearch = false, selectedGroup = null)
+    }
+
+    fun openGroup(name: String) {
+        _nav.value = _nav.value.copy(selectedGroup = name)
+    }
+
+    fun closeGroup() {
+        _nav.value = _nav.value.copy(selectedGroup = null)
+    }
+
+    /** 系统返回键:子级页先退回上级(不退出应用)。 */
+    fun clearSubLevel() {
+        _nav.value = _nav.value.copy(showSearch = false, selectedGroup = null)
+    }
+
     private fun collectCurrent() {
         collectJob?.cancel()
         collectJob = viewModelScope.launch {
@@ -96,6 +135,10 @@ class LibraryViewModel(
         }
     }
 
+    /** LIKE 通配符转义(终审 M4:用户输入 % / _ 按字面匹配)。 */
+    private fun escapeLike(q: String): String =
+        q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
     private fun flowFor(mode: Mode): Flow<List<TrackEntity>> = when (mode) {
         Mode.Flat -> queries.all()
         is Mode.Grouped -> when (mode.groupBy) {
@@ -103,6 +146,6 @@ class LibraryViewModel(
             GroupBy.ALBUM -> queries.byAlbum()
             GroupBy.FOLDER -> queries.byFolder()
         }
-        is Mode.Search -> flow { emit(queries.search(mode.q)) }
+        is Mode.Search -> flow { emit(queries.search(escapeLike(mode.q))) }
     }
 }

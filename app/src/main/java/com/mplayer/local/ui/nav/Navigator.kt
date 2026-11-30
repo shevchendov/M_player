@@ -1,10 +1,11 @@
 package com.mplayer.local.ui.nav
 
+import androidx.lifecycle.ViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
-/** 轻量路由(M2;spec §9 裁量:简单状态路由,不引 Navigation 依赖)。 */
+/** 路由目标(全 app 共享;页面级导航)。 */
 sealed interface Route {
     data object Library : Route
     data object NowPlaying : Route
@@ -12,8 +13,9 @@ sealed interface Route {
     data class PlaylistDetail(val playlistId: Long) : Route
 }
 
-class Navigator(initial: Route = Route.Library) {
-
+/** 轻量路由(M2;spec §9 裁量:简单状态路由,不引 Navigation 依赖)。
+ *  继承 ViewModel:Activity 重建(旋转/深浅色)后路由栈不丢(终审 I2)。 */
+class Navigator(initial: Route = Route.Library) : ViewModel() {
     private val stack = ArrayDeque<Route>().apply { addLast(initial) }
 
     private val _current = MutableStateFlow(initial)

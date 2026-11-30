@@ -24,7 +24,7 @@ object LrcParser {
         val timed = mutableListOf<LrcLine>()
         val plain = mutableListOf<String>()
 
-        for (rawLine in text.lines()) {
+        for (rawLine in text.removePrefix("\uFEFF").lines()) {
             val line = rawLine.trim()
             if (line.isEmpty()) continue
 
@@ -75,7 +75,7 @@ object LrcParser {
         return sorted.subList(first, last + 1)
     }
 
-    /** 字节层解码:UTF-8 严格校验失败按 GBK(LyricsResolver 复用)。 */
+    /** 字节层解码:UTF-8 严格校验失败按 GBK(LyricsResolver 复用);剥 UTF-8 BOM(终审 I4)。 */
     fun decode(raw: ByteArray): String {
         return try {
             Charsets.UTF_8.newDecoder()
@@ -83,8 +83,9 @@ object LrcParser {
                 .onUnmappableCharacter(CodingErrorAction.REPORT)
                 .decode(ByteBuffer.wrap(raw))
                 .toString()
+                .removePrefix("\uFEFF")
         } catch (_: CharacterCodingException) {
-            String(raw, charset("GBK"))
+            String(raw, charset("GBK")).removePrefix("\uFEFF")
         }
     }
 }

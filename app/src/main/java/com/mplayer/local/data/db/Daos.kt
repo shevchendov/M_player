@@ -43,8 +43,8 @@ interface TrackDao : DaoQueries {
     override fun byFolder(): Flow<List<TrackEntity>>
 
     @Query(
-        "SELECT * FROM tracks WHERE title LIKE '%' || :q || '%' " +
-            "OR artist LIKE '%' || :q || '%' OR album LIKE '%' || :q || '%'",
+        "SELECT * FROM tracks WHERE title LIKE '%' || :q || '%' ESCAPE '\\' " +
+            "OR artist LIKE '%' || :q || '%' ESCAPE '\\' OR album LIKE '%' || :q || '%' ESCAPE '\\'",
     )
     override suspend fun search(q: String): List<TrackEntity>
 

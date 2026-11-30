@@ -33,11 +33,12 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         setContent {
             MplayerTheme {
-                val navigator = remember { Navigator() }
-                val controller = remember { PlaybackController(this) }
+                // 终审 I2:Navigator 升级 ViewModel、Controller 进程级单例,旋转/深浅色切换后栈与状态不丢
+                val navigator: Navigator = viewModel(initializer = { Navigator() })
+                val controller = ServiceLocator.playbackController(this)
                 LaunchedEffect(Unit) { controller.connect() }
                 DisposableEffect(Unit) {
-                    onDispose { controller.disconnect() }
+                    onDispose { } // 连接随进程存活;singleton 不在 Activity dispose 时断开
                 }
                 val playback by controller.state.collectAsStateWithLifecycle()
                 val route by navigator.current.collectAsStateWithLifecycle()

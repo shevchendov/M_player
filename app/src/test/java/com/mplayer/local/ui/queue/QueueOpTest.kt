@@ -20,12 +20,13 @@ class QueueOpTest {
             titleAt = { i -> if (i == 1) "B" else null },
             artistAt = { i -> if (i == 2) "C" else null },
             currentIndex = 1,
+            uriAt = { i -> "u$i" },
         )
         assertEquals(
             listOf(
-                QueueItemUi(0, "—", null, false),
-                QueueItemUi(1, "B", null, true),
-                QueueItemUi(2, "—", "C", false),
+                QueueItemUi(0, "—", null, false, "u0"),
+                QueueItemUi(1, "B", null, true, "u1"),
+                QueueItemUi(2, "—", "C", false, "u2"),
             ),
             items,
         )

@@ -125,11 +125,15 @@ fun NowPlayingScreen(
 
         // 底部:进度 + 时间 + 控制
         Column {
-            // 线条 seek(方角 thumb,黑白)
+            // 线条 seek(方角 thumb,黑白):拖动期间用本地 dragFraction 保持 thumb 跟手,
+            // 松手(onValueChangeFinished)才真正 seek —— 避免每帧 seek 反复跳变(终审 I1)
+            var dragFraction by remember { mutableStateOf<Float?>(null) }
             Slider(
-                value = progressFraction(state.positionMs, state.durationMs),
-                onValueChange = { fraction ->
-                    controller.seekTo((fraction * state.durationMs).toLong())
+                value = dragFraction ?: progressFraction(state.positionMs, state.durationMs),
+                onValueChange = { fraction -> dragFraction = fraction },
+                onValueChangeFinished = {
+                    dragFraction?.let { controller.seekTo((it * state.durationMs).toLong()) }
+                    dragFraction = null
                 },
                 colors = SliderDefaults.colors(
                     thumbColor = c.ink,

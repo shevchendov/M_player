@@ -29,12 +29,13 @@ data class PlaybackUiState(
     val currentUri: String? = null,
 )
 
-/** 队列编辑行 UI 模型(队列页用)。 */
+/** 队列编辑行 UI 模型(队列页用);uri 供 LazyColumn 稳定 key(终审 M1)。 */
 data class QueueItemUi(
     val index: Int,
     val title: String,
     val artist: String?,
     val isCurrent: Boolean,
+    val uri: String?,
 )
 
 /** 队列构建纯函数:isCurrent 标记 + title 缺省 `—`(fake timeline 可测)。 */
@@ -43,12 +44,14 @@ fun buildQueueItems(
     titleAt: (Int) -> String?,
     artistAt: (Int) -> String?,
     currentIndex: Int,
+    uriAt: (Int) -> String? = { null },
 ): List<QueueItemUi> = (0 until count).map { i ->
     QueueItemUi(
         index = i,
         title = titleAt(i) ?: "—",
         artist = artistAt(i),
         isCurrent = i == currentIndex,
+        uri = uriAt(i),
     )
 }
 
@@ -116,6 +119,7 @@ class PlaybackController(context: Context) : QueueOps {
             titleAt = { i -> player.getMediaItemAt(i).mediaMetadata.title?.toString() },
             artistAt = { i -> player.getMediaItemAt(i).mediaMetadata.artist?.toString() },
             currentIndex = player.currentMediaItemIndex,
+            uriAt = { i -> player.getMediaItemAt(i).localConfiguration?.uri?.toString() },
         )
     }
 
@@ -212,10 +216,11 @@ class PlaybackController(context: Context) : QueueOps {
         c.play()
     }
 
-    /** 追加到现有队列尾部,不打断当前播放;空列表 no-op。 */
+    /** 追加到现有队列尾部,不打断当前播放(暂停态保持暂停,终审 M10);空列表 no-op。 */
     fun enqueueAll(tracks: List<TrackEntity>) {
         val c = controller ?: return
         if (tracks.isEmpty()) return
+        val wasEmpty = c.mediaItemCount == 0
         val items = tracks.map { t ->
             MediaItem.Builder()
                 .setUri(t.sourceUri)
@@ -228,9 +233,9 @@ class PlaybackController(context: Context) : QueueOps {
                 .build()
         }
         c.addMediaItems(items)
-        if (!c.isPlaying) {
-            // 队列原本为空/停止态:从新段起点开始播
-            if (c.mediaItemCount == items.size) c.prepare()
+        if (wasEmpty) {
+            // 队列原本为空:从新段起点开始播;非空时尊重当前暂停态
+            c.prepare()
             c.play()
         }
     }

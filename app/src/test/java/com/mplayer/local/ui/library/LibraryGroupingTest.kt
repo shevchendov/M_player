@@ -17,6 +17,8 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -136,5 +138,30 @@ class LibraryGroupingTest {
         val tracks = listOf(track("u1", album = "B"), track("u2", album = "A"))
         val groups = LibraryGroups.group(tracks, GroupBy.ALBUM)
         assertEquals(listOf("A", "B"), groups.map { it.first })
+    }
+
+    // ---- 库内子级导航状态(终审 I3:随 VM 存活) ----
+
+    @Test
+    fun nav_sublevel_lifecycle() = runTest(dispatcher) {
+        val model = readyModel()
+        assertFalse(model.nav.value.subLevelActive)
+
+        model.openSearch()
+        assertTrue(model.nav.value.showSearch)
+        model.clearSubLevel()
+        assertFalse(model.nav.value.subLevelActive)
+
+        model.setTab(3)
+        assertEquals(3, model.nav.value.selectedTab)
+        model.openGroup("/Music")
+        assertEquals("/Music", model.nav.value.selectedGroup)
+        assertTrue(model.nav.value.subLevelActive)
+
+        // 切 Tab 清除组选中,但不关搜索以外的子级
+        model.setTab(1)
+        assertNull(model.nav.value.selectedGroup)
+        model.closeSearch()
+        assertFalse(model.nav.value.subLevelActive)
     }
 }
