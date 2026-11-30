@@ -25,6 +25,8 @@ data class PlaybackUiState(
     val title: String? = null,
     val artist: String? = null,
     val queueSize: Int = 0,
+    /** 当前曲目 sourceUri(歌词 .lrc 查找经 DB 反查 dataPath 用;快照恢复路径兼容)。 */
+    val currentUri: String? = null,
 )
 
 /**
@@ -175,6 +177,7 @@ class PlaybackController(context: Context) {
             title = item?.mediaMetadata?.title?.toString(),
             artist = item?.mediaMetadata?.artist?.toString(),
             queueSize = player.mediaItemCount,
+            currentUri = item?.localConfiguration?.uri?.toString(),
         )
     }
 }

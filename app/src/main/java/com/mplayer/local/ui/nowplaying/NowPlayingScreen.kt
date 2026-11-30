@@ -3,7 +3,6 @@ package com.mplayer.local.ui.nowplaying
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -16,11 +15,15 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.mplayer.local.lyrics.Lyrics
+import com.mplayer.local.lyrics.LyricsResolver
 import com.mplayer.local.playback.PlaybackController
 import com.mplayer.local.playback.PlaybackUiState
 import com.mplayer.local.ui.components.formatTime
@@ -31,16 +34,30 @@ import kotlinx.coroutines.delay
 
 /**
  * 播放页(设计 §6 草图②,无频谱):
- * ← 返回;大字标题 + 艺术家;线条 seek;⏮ ⏸/▶ ⏭ 纯文字字形;时间 mm:ss(/h:mm:ss)。
- * 播放中每 500ms 轮询刷新进度。
+ * ← 返回;大字标题 + 艺术家;歌词区;线条 seek;⏮ ⏸/▶ ⏭ 纯文字字形。
+ * 播放中每 500ms 轮询刷新进度;换曲/内嵌歌词变化 → 重新解析歌词。
  */
 @Composable
 fun NowPlayingScreen(
     state: PlaybackUiState,
     controller: PlaybackController,
+    resolver: LyricsResolver,
+    lookupDataPath: suspend (uri: String) -> Pair<String, String?>?,
     onBack: () -> Unit,
 ) {
     val c = MplayerTheme.colors
+    val embedded by controller.embeddedLyrics.collectAsStateWithLifecycle()
+
+    // 歌词解析:曲目(URI)或内嵌歌词变化时重算;UI 线程只做状态写,文件 I/O 在 lambda 内切 IO
+    var lyrics by remember { mutableStateOf<Lyrics?>(null) }
+    LaunchedEffect(state.currentUri, embedded) {
+        val found = state.currentUri?.let { lookupDataPath(it) }
+        lyrics = resolver.resolve(
+            dataPath = found?.first,
+            embedded = embedded,
+            titleHint = found?.second,
+        )
+    }
 
     // 播放中轮询刷新进度;暂停/无播放时不轮询
     LaunchedEffect(state.isPlaying) {
@@ -73,7 +90,7 @@ fun NowPlayingScreen(
         }
 
         // 标题区
-        Column {
+        Column(Modifier.padding(vertical = 8.dp)) {
             Text(
                 text = state.title ?: "NO TRACK",
                 style = MplayerType.screenTitle,
@@ -83,9 +100,18 @@ fun NowPlayingScreen(
                 text = state.artist ?: "—",
                 style = MplayerType.sectionTab,
                 color = c.inkDim,
-                modifier = Modifier.padding(top = 8.dp),
+                modifier = Modifier.padding(top = 4.dp),
             )
         }
+
+        // 歌词区(中间弹性高度;无歌词时 NO LYRICS 占位)
+        LyricsPane(
+            lyrics = lyrics,
+            positionMs = state.positionMs,
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f),
+        )
 
         // 底部:进度 + 时间 + 控制
         Column {

@@ -11,18 +11,19 @@ sealed interface Lyrics {
  * - 内嵌含有效时间轴 → Synced;无时间轴 → Plain(不再回落 .lrc);
  * - 内嵌缺失时查同目录 .lrc(GBK 降级由 LrcParser 处理);
  * - 两路皆无 → null(UI 显 NO LYRICS)。
+ * lrcBytes 生产端注入:候选 = 同名.lrc 与 同标题.lrc。
  */
 class LyricsResolver(
-    private val lrcBytes: suspend (dataPath: String) -> ByteArray?,
+    private val lrcBytes: suspend (dataPath: String, titleHint: String?) -> ByteArray?,
 ) {
 
-    suspend fun resolve(track: com.mplayer.local.data.db.TrackEntity, embedded: String?): Lyrics? {
+    suspend fun resolve(dataPath: String?, embedded: String?, titleHint: String? = null): Lyrics? {
         embedded?.takeIf { it.isNotBlank() }?.let { text ->
             return toLyrics(text)
         }
 
-        val dataPath = track.dataPath ?: return null
-        val raw = lrcBytes(dataPath) ?: return null
+        if (dataPath == null) return null
+        val raw = lrcBytes(dataPath, titleHint) ?: return null
         return toLyrics(LrcParser.decode(raw))
     }
 

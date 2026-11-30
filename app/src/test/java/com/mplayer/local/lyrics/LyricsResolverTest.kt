@@ -29,16 +29,16 @@ class LyricsResolverTest {
     @Test
     fun embedded_takes_priority_over_lrc_file() = runTest {
         val lrc = "[00:01.00]from file".toByteArray()
-        val resolver = LyricsResolver(lrcBytes = { lrc })
-        val result = resolver.resolve(track(), embedded = "[00:02.00]from embedded")
+        val resolver = LyricsResolver(lrcBytes = { _, _ -> lrc })
+        val result = resolver.resolve(dataPath = "/x.mp3", embedded = "[00:02.00]from embedded")
         val synced = result as Lyrics.Synced
         assertEquals("from embedded", synced.lines.single().text)
     }
 
     @Test
     fun embedded_without_timestamps_becomes_plain() = runTest {
-        val resolver = LyricsResolver(lrcBytes = { null })
-        val result = resolver.resolve(track(), embedded = "第一段\n第二段")
+        val resolver = LyricsResolver(lrcBytes = { _, _ -> null })
+        val result = resolver.resolve(dataPath = "/x.mp3", embedded = "第一段\n第二段")
         val plain = result as Lyrics.Plain
         assertEquals("第一段\n第二段", plain.text)
     }
@@ -46,8 +46,8 @@ class LyricsResolverTest {
     @Test
     fun embedded_null_lrc_gbk_bytes_become_synced() = runTest {
         val gbk = "[00:01.00]我乘着卫星".toByteArray(charset("GBK"))
-        val resolver = LyricsResolver(lrcBytes = { gbk })
-        val result = resolver.resolve(track(), embedded = null)
+        val resolver = LyricsResolver(lrcBytes = { _, _ -> gbk })
+        val result = resolver.resolve(dataPath = "/x.mp3", embedded = null)
         val synced = result as Lyrics.Synced
         assertEquals(1_000, synced.lines.single().timeMs)
         assertEquals("我乘着卫星", synced.lines.single().text)
@@ -55,17 +55,27 @@ class LyricsResolverTest {
 
     @Test
     fun both_sources_absent_returns_null() = runTest {
-        val resolver = LyricsResolver(lrcBytes = { null })
-        assertNull(resolver.resolve(track(), embedded = null))
+        val resolver = LyricsResolver(lrcBytes = { _, _ -> null })
+        assertNull(resolver.resolve(dataPath = "/x.mp3", embedded = null))
     }
 
     @Test
     fun no_data_path_skips_lrc_lookup() = runTest {
         var lookedUp = false
-        val resolver = LyricsResolver(lrcBytes = { lookedUp = true; null })
-        resolver.resolve(track(dataPath = null), embedded = null)
+        val resolver = LyricsResolver(lrcBytes = { _, _ -> lookedUp = true; null })
+        resolver.resolve(dataPath = null, embedded = null, titleHint = "t")
         assertEquals(false, lookedUp)
     }
+
+    @Test
+    fun title_hint_forwarded_to_producer() = runTest {
+        var hinted: String? = null
+        val resolver = LyricsResolver(lrcBytes = { _, title -> hinted = title; null })
+        resolver.resolve(dataPath = "/x.mp3", embedded = null, titleHint = "卫星")
+        assertEquals("卫星", hinted)
+    }
+
+    // ---- EmbeddedLyricsReader ----
 
     @Test
     fun uslt_utf8_frame_extracted() {

@@ -15,6 +15,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.mplayer.local.lyrics.LyricsResolver
 import com.mplayer.local.playback.PlaybackController
 import com.mplayer.local.ui.library.LibraryScreen
 import com.mplayer.local.ui.nav.Navigator
@@ -23,6 +24,9 @@ import com.mplayer.local.ui.nowplaying.NowPlayingScreen
 import com.mplayer.local.ui.playlist.PlaylistDetailScreen
 import com.mplayer.local.ui.playlist.PlaylistsViewModel
 import com.mplayer.local.ui.theme.MplayerTheme
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -54,6 +58,30 @@ class MainActivity : ComponentActivity() {
                 })
                 val playlists by playlistsModel.playlists.collectAsStateWithLifecycle(initialValue = emptyList())
 
+                // 歌词解析器(F3):lrc 生产端 = 同名.lrc / 同标题.lrc,文件 I/O 切 IO 线程
+                val lyricsResolver = remember {
+                    LyricsResolver { dataPath, titleHint ->
+                        withContext(Dispatchers.IO) {
+                            val file = File(dataPath)
+                            val dir = file.parentFile ?: return@withContext null
+                            val baseName = file.nameWithoutExtension
+                            val candidates = buildList {
+                                add(File(dir, "$baseName.lrc"))
+                                titleHint?.takeIf { it.isNotBlank() && it != baseName }?.let {
+                                    add(File(dir, "$it.lrc"))
+                                }
+                            }
+                            candidates.firstOrNull { it.exists() }?.readBytes()
+                        }
+                    }
+                }
+                // URI → (dataPath, title) 反查(sourceUri 唯一索引;Room suspend DAO 自切 IO)
+                val lookupTrackInfo: suspend (String) -> Pair<String, String?>? = { uri ->
+                    runCatching { ServiceLocator.database(applicationContext).trackDao().findByUri(uri) }
+                        .getOrNull()
+                        ?.let { track -> track.dataPath?.let { dp -> dp to track.title } }
+                }
+
                 Box(Modifier.fillMaxSize().background(MplayerTheme.colors.paper)) {
                     when (route) {
                         Route.Library -> LibraryScreen(
@@ -71,6 +99,8 @@ class MainActivity : ComponentActivity() {
                         Route.NowPlaying -> NowPlayingScreen(
                             state = playback,
                             controller = controller,
+                            resolver = lyricsResolver,
+                            lookupDataPath = lookupTrackInfo,
                             onBack = { navigator.back() },
                         )
 

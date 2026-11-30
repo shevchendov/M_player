@@ -54,6 +54,9 @@ interface TrackDao : DaoQueries {
     @Query("SELECT * FROM tracks")
     suspend fun listAll(): List<TrackEntity>
 
+    @Query("SELECT * FROM tracks WHERE sourceUri = :uri LIMIT 1")
+    suspend fun findByUri(uri: String): TrackEntity?
+
     @Query("DELETE FROM tracks WHERE id IN (:ids)")
     suspend fun reconcileDelete(ids: List<Long>)
 }
