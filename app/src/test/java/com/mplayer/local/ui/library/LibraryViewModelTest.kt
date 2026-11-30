@@ -41,6 +41,7 @@ class LibraryViewModelTest {
         album = "al",
         durationMs = 100_000,
         folderPath = "/Music",
+        dataPath = null,
         sourceTag = SourceTag.LOCAL,
         addedAt = 1L,
     )

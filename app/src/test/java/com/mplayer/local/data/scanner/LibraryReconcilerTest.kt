@@ -18,11 +18,43 @@ class LibraryReconcilerTest {
             album = "al",
             durationMs = durationMs,
             folderPath = "/Music",
+            dataPath = null,
             sourceTag = tag,
             addedAt = 1L,
         )
 
-    private fun scanned(uri: String, durationMs: Long = 100_000) = ScanItem(
+    @Test
+    fun trailing_slash_folder_paths_are_normalized() {
+        val plan = LibraryReconciler.reconcile(
+            existing = emptyList(),
+            scanned = listOf(scanned("u1").copy(folderPath = "/Music/"), scanned("u2").copy(folderPath = "/Music")),
+            nowMs = 5L,
+        )
+        assertEquals(listOf("/Music", "/Music"), plan.toUpsert.map { it.folderPath })
+    }
+
+    @Test
+    fun datapath_change_triggers_upsert() {
+        val plan = LibraryReconciler.reconcile(
+            existing = listOf(existing("u1").copy(dataPath = "/old/t-u1.mp3")),
+            scanned = listOf(scanned("u1", dataPath = "/new/t-u1.mp3")),
+            nowMs = 5L,
+        )
+        assertEquals(1, plan.toUpsert.size)
+        assertEquals("/new/t-u1.mp3", plan.toUpsert[0].dataPath)
+    }
+
+    @Test
+    fun datapath_is_carried_into_upsert() {
+        val plan = LibraryReconciler.reconcile(
+            existing = emptyList(),
+            scanned = listOf(scanned("u1", dataPath = "/storage/t-u1.mp3")),
+            nowMs = 5L,
+        )
+        assertEquals("/storage/t-u1.mp3", plan.toUpsert[0].dataPath)
+    }
+
+    private fun scanned(uri: String, durationMs: Long = 100_000, dataPath: String? = null) = ScanItem(
         mediaStoreId = uri.hashCode().toLong(),
         uri = uri,
         title = "t-$uri",
@@ -30,6 +62,7 @@ class LibraryReconcilerTest {
         album = "al",
         durationMs = durationMs,
         folderPath = "/Music",
+        dataPath = dataPath,
     )
 
     @Test

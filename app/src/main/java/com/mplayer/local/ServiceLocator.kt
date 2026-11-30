@@ -1,6 +1,7 @@
 package com.mplayer.local
 
 import android.content.Context
+import com.mplayer.local.data.db.ALL_MIGRATIONS
 import com.mplayer.local.data.db.AppDatabase
 import androidx.room.Room
 
@@ -16,6 +17,8 @@ object ServiceLocator {
                 context.applicationContext,
                 AppDatabase::class.java,
                 AppDatabase.NAME,
-            ).build().also { database = it }
+            )
+                .addMigrations(*ALL_MIGRATIONS)
+                .build().also { database = it }
         }
 }

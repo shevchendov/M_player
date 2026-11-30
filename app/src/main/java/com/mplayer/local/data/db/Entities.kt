@@ -1,6 +1,7 @@
 package com.mplayer.local.data.db
 
 import androidx.room.Entity
+import androidx.room.ForeignKey
 import androidx.room.Index
 import androidx.room.PrimaryKey
 
@@ -24,6 +25,8 @@ data class TrackEntity(
     val album: String?,
     val durationMs: Long,
     val folderPath: String?,
+    /** v2:原始文件绝对路径(MediaStore DATA),用于同目录 .lrc 歌词查找(spec F3)。 */
+    val dataPath: String?,
     val sourceTag: SourceTag,
     val addedAt: Long,
 )
@@ -38,7 +41,21 @@ data class PlaylistEntity(
 @Entity(
     tableName = "playlist_entries",
     primaryKeys = ["playlistId", "trackId"],
-    indices = [Index("trackId")],
+    foreignKeys = [
+        ForeignKey(
+            entity = PlaylistEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["playlistId"],
+            onDelete = ForeignKey.CASCADE,
+        ),
+        ForeignKey(
+            entity = TrackEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["trackId"],
+            onDelete = ForeignKey.CASCADE,
+        ),
+    ],
+    indices = [Index("trackId"), Index("playlistId")],
 )
 data class PlaylistEntryEntity(
     val playlistId: Long,

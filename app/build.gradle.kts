@@ -40,6 +40,13 @@ android {
     lint {
         abortOnError = true
     }
+
+    testOptions {
+        // Robolectric 读 merged assets(Room 迁移测试的 schema JSON 位于 src/test/assets)
+        unitTests {
+            isIncludeAndroidResources = true
+        }
+    }
 }
 
 dependencies {

@@ -20,7 +20,7 @@ class SourceTagConverter {
         PlaylistEntryEntity::class,
         QueueSnapshotEntity::class,
     ],
-    version = 1,
+    version = 2,
     exportSchema = true,
 )
 @TypeConverters(SourceTagConverter::class)

@@ -64,6 +64,7 @@ object MediaStoreScanner {
                     album = cursor.getString(albumCol),
                     durationMs = cursor.getLong(durationCol),
                     folderPath = folderPath,
+                    dataPath = cursor.getString(dataCol),
                 )
             }
         }

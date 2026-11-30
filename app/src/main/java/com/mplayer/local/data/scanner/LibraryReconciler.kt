@@ -12,6 +12,7 @@ data class ScanItem(
     val album: String?,
     val durationMs: Long,
     val folderPath: String?,
+    val dataPath: String?,
 )
 
 /** 曲库对账计划:哪些行要写,哪些行要删。 */
@@ -44,7 +45,8 @@ object LibraryReconciler {
                 artist = item.artist,
                 album = item.album,
                 durationMs = item.durationMs,
-                folderPath = item.folderPath,
+                folderPath = normalizeFolder(item.folderPath),
+                dataPath = item.dataPath,
                 sourceTag = SourceTag.LOCAL,
                 addedAt = old?.addedAt ?: nowMs,
             )
@@ -58,11 +60,16 @@ object LibraryReconciler {
         return ReconcilePlan(toUpsert, toDeleteIds)
     }
 
+    /** 目录路径归一:剥末尾斜杠(RELATIVE_PATH 以 / 结尾),避免同目录裂成两组(Review Focus #5)。 */
+    private fun normalizeFolder(path: String?): String? =
+        path?.trimEnd('/')?.ifEmpty { null }
+
     private fun TrackEntity.contentMatches(item: ScanItem): Boolean =
         mediaStoreId == item.mediaStoreId &&
             title == item.title &&
             artist == item.artist &&
             album == item.album &&
             durationMs == item.durationMs &&
-            folderPath == item.folderPath
+            folderPath == normalizeFolder(item.folderPath) &&
+            dataPath == item.dataPath
 }
