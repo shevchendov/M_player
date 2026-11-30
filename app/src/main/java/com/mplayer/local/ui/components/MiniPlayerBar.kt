@@ -11,6 +11,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mplayer.local.ui.theme.HorizontalRule
@@ -37,7 +38,11 @@ fun MiniPlayerBar(
     modifier: Modifier = Modifier,
 ) {
     val c = MplayerTheme.colors
-    Column(modifier.fillMaxWidth().background(c.paper)) {
+    Column(
+        // 顶部横线 + 8dp 海拔阴影(业界底栏标准):与列表行形成结构分隔(真机反馈:与列表太相似)
+        modifier.fillMaxWidth().shadow(8.dp).background(c.paper),
+    ) {
+        HorizontalRule()
         Row(
             Modifier
                 .fillMaxWidth()
