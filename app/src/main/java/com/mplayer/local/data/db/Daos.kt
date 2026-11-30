@@ -9,28 +9,44 @@ import androidx.room.Relation
 import androidx.room.Transaction
 import kotlinx.coroutines.flow.Flow
 
+/** 三视图分组维度(spec F1)。 */
+enum class GroupBy { ARTIST, ALBUM, FOLDER }
+
+/** 曲库查询抽象(VM 依赖此接口而非 Room DAO,便于 fake)。 */
+interface DaoQueries {
+    fun all(): Flow<List<TrackEntity>>
+
+    fun byArtist(): Flow<List<TrackEntity>>
+
+    fun byAlbum(): Flow<List<TrackEntity>>
+
+    fun byFolder(): Flow<List<TrackEntity>>
+
+    suspend fun search(q: String): List<TrackEntity>
+}
+
 @Dao
-interface TrackDao {
+interface TrackDao : DaoQueries {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertAll(tracks: List<TrackEntity>)
 
     @Query("SELECT * FROM tracks ORDER BY folderPath, title")
-    fun all(): Flow<List<TrackEntity>>
+    override fun all(): Flow<List<TrackEntity>>
 
     @Query("SELECT * FROM tracks ORDER BY artist IS NULL, artist, title")
-    fun byArtist(): Flow<List<TrackEntity>>
+    override fun byArtist(): Flow<List<TrackEntity>>
 
     @Query("SELECT * FROM tracks ORDER BY album IS NULL, album, artist, title")
-    fun byAlbum(): Flow<List<TrackEntity>>
+    override fun byAlbum(): Flow<List<TrackEntity>>
 
     @Query("SELECT * FROM tracks ORDER BY folderPath IS NULL, folderPath, title")
-    fun byFolder(): Flow<List<TrackEntity>>
+    override fun byFolder(): Flow<List<TrackEntity>>
 
     @Query(
         "SELECT * FROM tracks WHERE title LIKE '%' || :q || '%' " +
             "OR artist LIKE '%' || :q || '%' OR album LIKE '%' || :q || '%'",
     )
-    suspend fun search(q: String): List<TrackEntity>
+    override suspend fun search(q: String): List<TrackEntity>
 
     @Query("SELECT * FROM tracks WHERE folderPath = :path ORDER BY title")
     suspend fun tracksByFolder(path: String): List<TrackEntity>

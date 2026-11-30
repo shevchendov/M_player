@@ -18,18 +18,24 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextField
+import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.mplayer.local.ServiceLocator
+import com.mplayer.local.data.db.GroupBy
 import com.mplayer.local.data.db.TrackEntity
 import com.mplayer.local.data.scanner.LibraryRepository
 import com.mplayer.local.ui.components.MiniPlayerBar
@@ -58,7 +64,21 @@ private fun hasNotificationPermission(context: android.content.Context): Boolean
         ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
     } ?: true
 
-/** 曲库主页(设计草图①)。 */
+/** 顶栏 Tab(M2 全部启用;「在线」M3、「列表」Task 5 接线前置灰)。 */
+private data class LibraryTab(val label: String, val mode: Mode?, val enabled: Boolean)
+
+private val TABS = listOf(
+    LibraryTab("乐库", Mode.Flat, true),
+    LibraryTab("歌手", Mode.Grouped(GroupBy.ARTIST), true),
+    LibraryTab("专辑", Mode.Grouped(GroupBy.ALBUM), true),
+    LibraryTab("文件夹", Mode.Grouped(GroupBy.FOLDER), true),
+    LibraryTab("列表", null, false),
+    LibraryTab("在线", null, false),
+)
+
+private fun modeForTab(index: Int): Mode = TABS[index].mode ?: Mode.Flat
+
+/** 曲库主页(设计草图①;M2 三视图 + 搜索,spec F1)。 */
 @Composable
 fun LibraryScreen(
     currentTitle: String? = null,
@@ -73,7 +93,7 @@ fun LibraryScreen(
     val model: LibraryViewModel = viewModel(initializer = {
         val appContext = context.applicationContext
         LibraryViewModel(
-            tracksFlow = ServiceLocator.database(appContext).trackDao().all(),
+            queries = ServiceLocator.database(appContext).trackDao(),
             refresh = {
                 LibraryRepository(ServiceLocator.database(appContext).trackDao())
                     .refreshLibrary(appContext)
@@ -81,6 +101,12 @@ fun LibraryScreen(
         )
     })
     val state by model.state.collectAsStateWithLifecycle()
+    val mode by model.mode.collectAsStateWithLifecycle()
+
+    // 本地 UI 状态:选中 Tab、搜索页开关、分组二级页选中组
+    var selectedTab by remember { mutableStateOf(0) }
+    var showSearch by remember { mutableStateOf(false) }
+    var selectedGroup by remember { mutableStateOf<String?>(null) }
 
     val audio = remember { audioPermissions() }
     val audioLauncher = rememberLauncherForActivityResult(
@@ -107,53 +133,122 @@ fun LibraryScreen(
     val c = MplayerTheme.colors
     Box(Modifier.fillMaxSize().background(c.paper)) {
         Column(Modifier.fillMaxSize()) {
-            // 顶栏:M_PLAYER(极客风 logo,设计草图①)
-            Text(
-                text = "M_PLAYER",
-                style = MplayerType.screenTitle,
-                color = c.ink,
-                modifier = Modifier.padding(16.dp),
-            )
-            HorizontalRule()
-
-            // Tab 占位(本期仅「乐库」可用,M2 起逐个启用)
-            Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)) {
-                listOf("乐库", "在线", "文件夹", "列表").forEachIndexed { i, label ->
-                    Text(
-                        text = label,
-                        style = MplayerType.sectionTab,
-                        color = if (i == 0) c.ink else c.inkDim,
-                        modifier = Modifier
-                            .padding(end = 20.dp)
-                            .clickable(enabled = false) {},
-                    )
-                }
+            // 顶栏:M_PLAYER + 搜索入口(极客风,设计草图①)
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "M_PLAYER",
+                    style = MplayerType.screenTitle,
+                    color = c.ink,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    text = "⌕",
+                    style = MplayerType.screenTitle,
+                    color = c.ink,
+                    modifier = Modifier
+                        .padding(start = 12.dp)
+                        .clickable {
+                            selectedGroup = null
+                            showSearch = true
+                        },
+                )
             }
             HorizontalRule()
 
-            when (val s = state) {
-                is LibraryUiState.PermissionDenied -> PermissionDeniedPane(
-                    onGrant = { audioLauncher.launch(audio) },
+            if (showSearch) {
+                SearchPane(
+                    onQueryChange = { model.search(it) },
+                    onClose = {
+                        showSearch = false
+                        selectedGroup = null
+                        model.setMode(modeForTab(selectedTab))
+                    },
+                    state = state,
+                    onPlayTrack = onPlayTrack,
                 )
+            } else {
+                // Tab 行(下划线式选中态,设计 §6)
+                Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)) {
+                    TABS.forEachIndexed { i, tab ->
+                        val active = i == selectedTab
+                        Text(
+                            text = if (active) "[${tab.label}]" else tab.label,
+                            style = MplayerType.sectionTab,
+                            color = if (active) c.ink else c.inkDim,
+                            modifier = Modifier
+                                .padding(end = 16.dp)
+                                .clickable(enabled = tab.enabled) {
+                                    selectedTab = i
+                                    selectedGroup = null
+                                    model.setMode(modeForTab(i))
+                                },
+                        )
+                    }
+                }
+                HorizontalRule()
 
-                LibraryUiState.Loading -> PaneMessage("[扫描中…]")
+                val tracks = (state as? LibraryUiState.Ready)?.tracks ?: emptyList()
 
-                LibraryUiState.Error -> PaneMessage("[ERROR]")
-
-                is LibraryUiState.Ready ->
-                    if (s.tracks.isEmpty()) {
-                        PaneMessage("NO TRACKS")
-                    } else {
-                        LazyColumn(
-                            Modifier.fillMaxSize(),
-                            // 底部留白:迷你播放条悬浮时不遮挡最后曲目(I8)
-                            contentPadding = PaddingValues(bottom = 72.dp),
-                        ) {
-                            itemsIndexed(s.tracks) { i, track ->
-                                TrackRow(i, track) { onPlayTrack(s.tracks, i) }
+                when (val m = mode) {
+                    is Mode.Grouped -> {
+                        // 二级页:组内曲目
+                        val group = selectedGroup
+                        if (group != null) {
+                            GroupTrackListPane(
+                                groupName = group,
+                                tracks = tracks.filter {
+                                    (LibraryGroups.groupKey(it, m.groupBy)) == group
+                                },
+                                onBack = { selectedGroup = null },
+                                onPlayTrack = onPlayTrack,
+                            )
+                        } else {
+                            // 一级页:分组列表
+                            if (tracks.isEmpty()) {
+                                PaneMessage("NO TRACKS")
+                            } else {
+                                val groups = LibraryGroups.group(tracks, m.groupBy)
+                                LazyColumn(
+                                    Modifier.fillMaxSize(),
+                                    contentPadding = PaddingValues(bottom = 72.dp),
+                                ) {
+                                    itemsIndexed(groups) { _, (name, items) ->
+                                        Text(
+                                            text = "$name  ${items.size}",
+                                            style = MplayerType.trackTitle,
+                                            color = c.ink,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clickable { selectedGroup = name }
+                                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                                        )
+                                        HorizontalRule()
+                                    }
+                                }
                             }
                         }
                     }
+
+                    else -> {
+                        // 平铺乐库 / 搜索结果外的普通列表
+                        if (tracks.isEmpty()) {
+                            PaneMessage("NO TRACKS")
+                        } else {
+                            LazyColumn(
+                                Modifier.fillMaxSize(),
+                                // 底部留白:迷你播放条悬浮时不遮挡最后曲目(I8)
+                                contentPadding = PaddingValues(bottom = 72.dp),
+                            ) {
+                                itemsIndexed(tracks) { i, track ->
+                                    TrackRow(i, track) { onPlayTrack(tracks, i) }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -167,6 +262,109 @@ fun LibraryScreen(
                 onOpen = onOpenNowPlaying,
                 modifier = Modifier.align(Alignment.BottomCenter),
             )
+        }
+    }
+}
+
+/** 分组二级页:`← 组名` + 组内曲目(复用 TrackRow)。 */
+@Composable
+private fun GroupTrackListPane(
+    groupName: String,
+    tracks: List<TrackEntity>,
+    onBack: () -> Unit,
+    onPlayTrack: (List<TrackEntity>, Int) -> Unit,
+) {
+    val c = MplayerTheme.colors
+    if (tracks.isEmpty()) {
+        PaneMessage("NO TRACKS")
+        return
+    }
+    Column(Modifier.fillMaxSize()) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "←",
+                style = MplayerType.screenTitle,
+                color = c.ink,
+                modifier = Modifier
+                    .padding(end = 16.dp)
+                    .clickable(onClick = onBack),
+            )
+            Text(text = groupName, style = MplayerType.screenTitle, color = c.ink)
+        }
+        HorizontalRule()
+        LazyColumn(
+            Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(bottom = 72.dp),
+        ) {
+            itemsIndexed(tracks) { i, track ->
+                TrackRow(i, track) { onPlayTrack(tracks, i) }
+            }
+        }
+    }
+}
+
+/** 搜索页(等宽输入 + 实时结果;spec F1 全局搜索)。 */
+@Composable
+private fun SearchPane(
+    onQueryChange: (String) -> Unit,
+    onClose: () -> Unit,
+    state: LibraryUiState,
+    onPlayTrack: (List<TrackEntity>, Int) -> Unit,
+) {
+    val c = MplayerTheme.colors
+    var query by remember { mutableStateOf("") }
+    Column(Modifier.fillMaxSize()) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "←",
+                style = MplayerType.screenTitle,
+                color = c.ink,
+                modifier = Modifier
+                    .padding(end = 16.dp)
+                    .clickable(onClick = onClose),
+            )
+            TextField(
+                value = query,
+                onValueChange = {
+                    query = it
+                    onQueryChange(it)
+                },
+                singleLine = true,
+                placeholder = {
+                    Text(text = "SEARCH", style = MplayerType.sectionTab, color = c.inkDim)
+                },
+                textStyle = MplayerType.trackTitle.copy(color = c.ink),
+                visualTransformation = VisualTransformation.None,
+                colors = TextFieldDefaults.colors(
+                    focusedContainerColor = c.paper,
+                    unfocusedContainerColor = c.paper,
+                    focusedIndicatorColor = c.ink,
+                    unfocusedIndicatorColor = c.inkDim,
+                    cursorColor = c.ink,
+                ),
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+        HorizontalRule()
+
+        val tracks = (state as? LibraryUiState.Ready)?.tracks ?: emptyList()
+        if (tracks.isEmpty()) {
+            PaneMessage("NO MATCH")
+        } else {
+            LazyColumn(
+                Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(bottom = 72.dp),
+            ) {
+                itemsIndexed(tracks) { i, track ->
+                    TrackRow(i, track) { onPlayTrack(tracks, i) }
+                }
+            }
         }
     }
 }

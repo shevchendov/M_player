@@ -1,10 +1,13 @@
 package com.mplayer.local.ui.library
 
+import com.mplayer.local.data.db.DaoQueries
 import com.mplayer.local.data.db.SourceTag
 import com.mplayer.local.data.db.TrackEntity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
@@ -46,8 +49,18 @@ class LibraryViewModelTest {
         addedAt = 1L,
     )
 
+    private class FakeQueries(
+        private val flow: Flow<List<TrackEntity>>,
+    ) : DaoQueries {
+        override fun all(): Flow<List<TrackEntity>> = flow
+        override fun byArtist(): Flow<List<TrackEntity>> = flow
+        override fun byAlbum(): Flow<List<TrackEntity>> = flow
+        override fun byFolder(): Flow<List<TrackEntity>> = flow
+        override suspend fun search(q: String): List<TrackEntity> = flow.first()
+    }
+
     private fun vm(tracks: MutableStateFlow<List<TrackEntity>>) = LibraryViewModel(
-        tracksFlow = tracks,
+        queries = FakeQueries(tracks),
         refresh = { refreshCount++ },
     )
 
@@ -101,7 +114,7 @@ class LibraryViewModelTest {
         val failing = kotlinx.coroutines.flow.flow<List<com.mplayer.local.data.db.TrackEntity>> {
             throw RuntimeException("db down")
         }
-        val model = LibraryViewModel(tracksFlow = failing, refresh = { refreshCount++ })
+        val model = LibraryViewModel(queries = FakeQueries(failing), refresh = { refreshCount++ })
         model.onPermissionResult(granted = true)
         advanceUntilIdle()
         assertTrue(model.state.value is LibraryUiState.Error)
