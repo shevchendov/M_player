@@ -29,11 +29,50 @@ data class PlaybackUiState(
     val currentUri: String? = null,
 )
 
+/** 队列编辑行 UI 模型(队列页用)。 */
+data class QueueItemUi(
+    val index: Int,
+    val title: String,
+    val artist: String?,
+    val isCurrent: Boolean,
+)
+
+/** 队列构建纯函数:isCurrent 标记 + title 缺省 `—`(fake timeline 可测)。 */
+fun buildQueueItems(
+    count: Int,
+    titleAt: (Int) -> String?,
+    artistAt: (Int) -> String?,
+    currentIndex: Int,
+): List<QueueItemUi> = (0 until count).map { i ->
+    QueueItemUi(
+        index = i,
+        title = titleAt(i) ?: "—",
+        artist = artistAt(i),
+        isCurrent = i == currentIndex,
+    )
+}
+
+/** 越界钳制纯函数:move/remove 守卫复用(越界 no-op 不抛)。 */
+fun validIndex(index: Int, count: Int): Boolean = index in 0 until count
+
+/** 队列操作抽象(QueueViewModel 依赖;PlaybackController 实现,主线程访问)。 */
+interface QueueOps {
+    val queueItems: StateFlow<List<QueueItemUi>>
+
+    fun moveItem(from: Int, to: Int)
+
+    fun removeAt(index: Int)
+
+    fun clear()
+
+    fun jumpTo(index: Int)
+}
+
 /**
  * UI → 播放服务的桥(MediaController,设计 F2):
  * UI 层不感知 ExoPlayer,只依赖本类签名。
  */
-class PlaybackController(context: Context) {
+class PlaybackController(context: Context) : QueueOps {
 
     private val appContext = context.applicationContext
     private var controller: MediaController? = null
@@ -45,9 +84,19 @@ class PlaybackController(context: Context) {
     private val _embeddedLyrics = MutableStateFlow<String?>(null)
     val embeddedLyrics: StateFlow<String?> = _embeddedLyrics.asStateFlow()
 
+    private val _queueItems = MutableStateFlow(emptyList<QueueItemUi>())
+    override val queueItems: StateFlow<List<QueueItemUi>> = _queueItems.asStateFlow()
+
     private val listener = object : Player.Listener {
         override fun onEvents(player: Player, events: Player.Events) {
             syncState(player)
+            if (events.contains(Player.EVENT_TIMELINE_CHANGED) ||
+                events.contains(Player.EVENT_MEDIA_ITEM_TRANSITION) ||
+                events.contains(Player.EVENT_MEDIA_METADATA_CHANGED) ||
+                events.contains(Player.EVENT_SHUFFLE_MODE_ENABLED_CHANGED)
+            ) {
+                rebuildQueue(player)
+            }
         }
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
@@ -57,6 +106,15 @@ class PlaybackController(context: Context) {
         override fun onMetadata(metadata: Metadata) {
             _embeddedLyrics.value = EmbeddedLyricsReader.extract(metadata)
         }
+    }
+
+    private fun rebuildQueue(player: Player) {
+        _queueItems.value = buildQueueItems(
+            count = player.mediaItemCount,
+            titleAt = { i -> player.getMediaItemAt(i).mediaMetadata.title?.toString() },
+            artistAt = { i -> player.getMediaItemAt(i).mediaMetadata.artist?.toString() },
+            currentIndex = player.currentMediaItemIndex,
+        )
     }
 
     suspend fun connect() {
@@ -123,25 +181,33 @@ class PlaybackController(context: Context) {
     }
 
     /** 队列内移动(越界 no-op 不抛)。 */
-    fun moveItem(from: Int, to: Int) {
+    override fun moveItem(from: Int, to: Int) {
         val c = controller ?: return
         val count = c.mediaItemCount
-        if (from !in 0 until count || to !in 0 until count || from == to) return
+        if (!validIndex(from, count) || !validIndex(to, count) || from == to) return
         c.moveMediaItem(from, to)
     }
 
     /** 删除队列指定位置(越界 no-op 不抛)。 */
-    fun removeAt(index: Int) {
+    override fun removeAt(index: Int) {
         val c = controller ?: return
-        if (index !in 0 until c.mediaItemCount) return
+        if (!validIndex(index, c.mediaItemCount)) return
         c.removeMediaItem(index)
     }
 
     /** 清空队列(停止播放)。 */
-    fun clear() {
+    override fun clear() {
         val c = controller ?: return
         c.stop()
         c.clearMediaItems()
+    }
+
+    /** 跳转到队列指定曲目(切曲,从头播);越界 no-op。 */
+    override fun jumpTo(index: Int) {
+        val c = controller ?: return
+        if (!validIndex(index, c.mediaItemCount)) return
+        c.seekTo(index, 0)
+        c.play()
     }
 
     /** 追加到现有队列尾部,不打断当前播放;空列表 no-op。 */

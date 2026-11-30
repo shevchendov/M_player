@@ -11,7 +11,6 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -23,6 +22,7 @@ import com.mplayer.local.ui.nav.Route
 import com.mplayer.local.ui.nowplaying.NowPlayingScreen
 import com.mplayer.local.ui.playlist.PlaylistDetailScreen
 import com.mplayer.local.ui.playlist.PlaylistsViewModel
+import com.mplayer.local.ui.queue.QueueScreen
 import com.mplayer.local.ui.theme.MplayerTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -102,6 +102,12 @@ class MainActivity : ComponentActivity() {
                             resolver = lyricsResolver,
                             lookupDataPath = lookupTrackInfo,
                             onBack = { navigator.back() },
+                            onOpenQueue = { navigator.open(Route.QueueEditor) },
+                        )
+
+                        Route.QueueEditor -> QueueScreen(
+                            controller = controller,
+                            onBack = { navigator.back() },
                         )
 
                         is Route.PlaylistDetail -> PlaylistDetailScreen(
@@ -113,9 +119,6 @@ class MainActivity : ComponentActivity() {
                             onBack = { navigator.back() },
                             onPlayTrack = { tracks, index -> controller.playTracks(tracks, index) },
                         )
-
-                        // 队列编辑页 Task 9 接入,先渲染空壳保穷尽
-                        Route.QueueEditor -> Box(Modifier.fillMaxSize())
                     }
                 }
             }

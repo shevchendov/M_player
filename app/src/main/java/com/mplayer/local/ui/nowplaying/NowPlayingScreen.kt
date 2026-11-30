@@ -44,6 +44,7 @@ fun NowPlayingScreen(
     resolver: LyricsResolver,
     lookupDataPath: suspend (uri: String) -> Pair<String, String?>?,
     onBack: () -> Unit,
+    onOpenQueue: () -> Unit = {},
 ) {
     val c = MplayerTheme.colors
     val embedded by controller.embeddedLyrics.collectAsStateWithLifecycle()
@@ -86,7 +87,16 @@ fun NowPlayingScreen(
                     onClick = onBack,
                 ),
             )
-            Text(text = "≡", style = MplayerType.screenTitle, color = c.ink)
+            Text(
+                text = "≡",
+                style = MplayerType.screenTitle,
+                color = c.ink,
+                modifier = Modifier.clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = onOpenQueue,
+                ),
+            )
         }
 
         // 标题区
