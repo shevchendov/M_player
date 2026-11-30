@@ -47,6 +47,8 @@ fun MiniPlayerBar(
                 color = c.ink,
                 modifier = Modifier
                     .padding(start = 12.dp)
+                    // 扩大触达热区(评审 minor 8)
+                    .padding(horizontal = 12.dp, vertical = 14.dp)
                     .clickable(onClick = onTogglePlayPause),
             )
         }

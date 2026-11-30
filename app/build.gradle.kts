@@ -64,3 +64,8 @@ dependencies {
     testImplementation(libs.coroutines.test)
     testImplementation(libs.room.testing)
 }
+
+ksp {
+    // Room schema 导出(评审 minor 1:M2+ 迁移基线),JSON 入 git
+    arg("room.schemaLocation", "$projectDir/schemas")
+}

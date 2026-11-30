@@ -21,7 +21,7 @@ class SourceTagConverter {
         QueueSnapshotEntity::class,
     ],
     version = 1,
-    exportSchema = false,
+    exportSchema = true,
 )
 @TypeConverters(SourceTagConverter::class)
 abstract class AppDatabase : RoomDatabase() {
