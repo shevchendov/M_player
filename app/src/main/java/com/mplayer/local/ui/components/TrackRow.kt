@@ -20,9 +20,14 @@ fun formatTime(ms: Long): String {
     return "%02d:%02d".format(totalSec / 60, totalSec % 60)
 }
 
-/** 曲目行:序号 标题 艺术家 时长(纯文字,设计 F1)。 */
+/** 曲目行:序号 标题 艺术家 时长(纯文字,设计 F1);trailing 供歌单详情等附加操作。 */
 @Composable
-fun TrackRow(index: Int, track: TrackEntity, onClick: () -> Unit) {
+fun TrackRow(
+    index: Int,
+    track: TrackEntity,
+    onClick: () -> Unit,
+    trailing: (@Composable () -> Unit)? = null,
+) {
     val c = MplayerTheme.colors
     Row(
         Modifier
@@ -42,5 +47,6 @@ fun TrackRow(index: Int, track: TrackEntity, onClick: () -> Unit) {
             Text(track.artist ?: "—", style = MplayerType.trackMeta, color = c.inkDim, maxLines = 1)
         }
         Text(formatTime(track.durationMs), style = MplayerType.time, color = c.inkDim)
+        trailing?.invoke()
     }
 }

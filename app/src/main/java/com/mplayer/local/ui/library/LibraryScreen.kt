@@ -40,6 +40,8 @@ import com.mplayer.local.data.db.TrackEntity
 import com.mplayer.local.data.scanner.LibraryRepository
 import com.mplayer.local.ui.components.MiniPlayerBar
 import com.mplayer.local.ui.components.TrackRow
+import com.mplayer.local.ui.playlist.PlaylistsScreen
+import com.mplayer.local.ui.playlist.PlaylistsViewModel
 import com.mplayer.local.ui.theme.HorizontalRule
 import com.mplayer.local.ui.theme.MplayerTheme
 import com.mplayer.local.ui.theme.MplayerType
@@ -64,15 +66,18 @@ private fun hasNotificationPermission(context: android.content.Context): Boolean
         ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
     } ?: true
 
-/** 顶栏 Tab(M2 全部启用;「在线」M3、「列表」Task 5 接线前置灰)。 */
+/** 顶栏 Tab(M2 全部启用;「在线」M3 接线前置灰)。 */
 private data class LibraryTab(val label: String, val mode: Mode?, val enabled: Boolean)
+
+/** 「列表」Tab 下标(TABS 中的固定位置;渲染 PlaylistsPane)。 */
+private const val TAB_PLAYLISTS = 4
 
 private val TABS = listOf(
     LibraryTab("乐库", Mode.Flat, true),
     LibraryTab("歌手", Mode.Grouped(GroupBy.ARTIST), true),
     LibraryTab("专辑", Mode.Grouped(GroupBy.ALBUM), true),
     LibraryTab("文件夹", Mode.Grouped(GroupBy.FOLDER), true),
-    LibraryTab("列表", null, false),
+    LibraryTab("列表", null, true),
     LibraryTab("在线", null, false),
 )
 
@@ -88,6 +93,8 @@ fun LibraryScreen(
     onPlayTrack: (List<TrackEntity>, Int) -> Unit = { _, _ -> },
     onTogglePlayPause: () -> Unit = {},
     onOpenNowPlaying: () -> Unit = {},
+    onOpenPlaylist: (Long) -> Unit = {},
+    playlistsModel: PlaylistsViewModel? = null,
 ) {
     val context = LocalContext.current
     val model: LibraryViewModel = viewModel(initializer = {
@@ -190,60 +197,69 @@ fun LibraryScreen(
                 }
                 HorizontalRule()
 
-                val tracks = (state as? LibraryUiState.Ready)?.tracks ?: emptyList()
+                if (selectedTab == TAB_PLAYLISTS) {
+                    // 「列表」Tab:播放列表管理(spec F2)
+                    if (playlistsModel != null) {
+                        PlaylistsScreen(model = playlistsModel, onOpenPlaylist = onOpenPlaylist)
+                    } else {
+                        PaneMessage("NO PLAYLISTS")
+                    }
+                } else {
+                    val tracks = (state as? LibraryUiState.Ready)?.tracks ?: emptyList()
 
-                when (val m = mode) {
-                    is Mode.Grouped -> {
-                        // 二级页:组内曲目
-                        val group = selectedGroup
-                        if (group != null) {
-                            GroupTrackListPane(
-                                groupName = group,
-                                tracks = tracks.filter {
-                                    (LibraryGroups.groupKey(it, m.groupBy)) == group
-                                },
-                                onBack = { selectedGroup = null },
-                                onPlayTrack = onPlayTrack,
-                            )
-                        } else {
-                            // 一级页:分组列表
-                            if (tracks.isEmpty()) {
-                                PaneMessage("NO TRACKS")
+                    when (val m = mode) {
+                        is Mode.Grouped -> {
+                            // 二级页:组内曲目
+                            val group = selectedGroup
+                            if (group != null) {
+                                GroupTrackListPane(
+                                    groupName = group,
+                                    tracks = tracks.filter {
+                                        (LibraryGroups.groupKey(it, m.groupBy)) == group
+                                    },
+                                    onBack = { selectedGroup = null },
+                                    onPlayTrack = onPlayTrack,
+                                )
                             } else {
-                                val groups = LibraryGroups.group(tracks, m.groupBy)
-                                LazyColumn(
-                                    Modifier.fillMaxSize(),
-                                    contentPadding = PaddingValues(bottom = 72.dp),
-                                ) {
-                                    itemsIndexed(groups) { _, (name, items) ->
-                                        Text(
-                                            text = "$name  ${items.size}",
-                                            style = MplayerType.trackTitle,
-                                            color = c.ink,
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .clickable { selectedGroup = name }
-                                                .padding(horizontal = 16.dp, vertical = 12.dp),
-                                        )
-                                        HorizontalRule()
+                                // 一级页:分组列表
+                                if (tracks.isEmpty()) {
+                                    PaneMessage("NO TRACKS")
+                                } else {
+                                    val groups = LibraryGroups.group(tracks, m.groupBy)
+                                    LazyColumn(
+                                        Modifier.fillMaxSize(),
+                                        contentPadding = PaddingValues(bottom = 72.dp),
+                                    ) {
+                                        itemsIndexed(groups) { _, (name, items) ->
+                                            Text(
+                                                text = "$name  ${items.size}",
+                                                style = MplayerType.trackTitle,
+                                                color = c.ink,
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clickable { selectedGroup = name }
+                                                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                                            )
+                                            HorizontalRule()
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
 
-                    else -> {
-                        // 平铺乐库 / 搜索结果外的普通列表
-                        if (tracks.isEmpty()) {
-                            PaneMessage("NO TRACKS")
-                        } else {
-                            LazyColumn(
-                                Modifier.fillMaxSize(),
-                                // 底部留白:迷你播放条悬浮时不遮挡最后曲目(I8)
-                                contentPadding = PaddingValues(bottom = 72.dp),
-                            ) {
-                                itemsIndexed(tracks) { i, track ->
-                                    TrackRow(i, track) { onPlayTrack(tracks, i) }
+                        else -> {
+                            // 平铺乐库 / 搜索结果外的普通列表
+                            if (tracks.isEmpty()) {
+                                PaneMessage("NO TRACKS")
+                            } else {
+                                LazyColumn(
+                                    Modifier.fillMaxSize(),
+                                    // 底部留白:迷你播放条悬浮时不遮挡最后曲目(I8)
+                                    contentPadding = PaddingValues(bottom = 72.dp),
+                                ) {
+                                    itemsIndexed(tracks) { i, track ->
+                                        TrackRow(i, track, onClick = { onPlayTrack(tracks, i) })
+                                    }
                                 }
                             }
                         }
@@ -300,7 +316,7 @@ private fun GroupTrackListPane(
             contentPadding = PaddingValues(bottom = 72.dp),
         ) {
             itemsIndexed(tracks) { i, track ->
-                TrackRow(i, track) { onPlayTrack(tracks, i) }
+                TrackRow(i, track, onClick = { onPlayTrack(tracks, i) })
             }
         }
     }
@@ -362,7 +378,7 @@ private fun SearchPane(
                 contentPadding = PaddingValues(bottom = 72.dp),
             ) {
                 itemsIndexed(tracks) { i, track ->
-                    TrackRow(i, track) { onPlayTrack(tracks, i) }
+                    TrackRow(i, track, onClick = { onPlayTrack(tracks, i) })
                 }
             }
         }
