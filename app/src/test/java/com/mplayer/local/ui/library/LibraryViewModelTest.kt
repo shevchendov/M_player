@@ -1,0 +1,87 @@
+package com.mplayer.local.ui.library
+
+import com.mplayer.local.data.db.SourceTag
+import com.mplayer.local.data.db.TrackEntity
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class LibraryViewModelTest {
+
+    private val dispatcher = StandardTestDispatcher()
+    private var refreshCount = 0
+
+    @Before
+    fun setUp() {
+        Dispatchers.setMain(dispatcher)
+        refreshCount = 0
+    }
+
+    @After
+    fun tearDown() {
+        Dispatchers.resetMain()
+    }
+
+    private fun track(uri: String) = TrackEntity(
+        mediaStoreId = null,
+        sourceUri = uri,
+        title = "t-$uri",
+        artist = "a",
+        album = "al",
+        durationMs = 100_000,
+        folderPath = "/Music",
+        sourceTag = SourceTag.LOCAL,
+        addedAt = 1L,
+    )
+
+    private fun vm(tracks: MutableStateFlow<List<TrackEntity>>) = LibraryViewModel(
+        tracksFlow = tracks,
+        refresh = { refreshCount++ },
+    )
+
+    @Test
+    fun permission_denied_state_emitted_when_permission_not_granted() = runTest(dispatcher) {
+        val model = vm(MutableStateFlow(emptyList()))
+        model.onPermissionResult(granted = false)
+        advanceUntilIdle()
+        assertTrue(model.state.value is LibraryUiState.PermissionDenied)
+    }
+
+    @Test
+    fun ready_empty_when_permission_granted_and_library_empty() = runTest(dispatcher) {
+        val model = vm(MutableStateFlow(emptyList()))
+        model.onPermissionResult(granted = true)
+        advanceUntilIdle()
+        val state = model.state.value
+        assertTrue(state is LibraryUiState.Ready && state.tracks.isEmpty())
+    }
+
+    @Test
+    fun ready_with_tracks_when_library_has_tracks() = runTest(dispatcher) {
+        val model = vm(MutableStateFlow(listOf(track("u1"), track("u2"))))
+        model.onPermissionResult(granted = true)
+        advanceUntilIdle()
+        val state = model.state.value
+        assertTrue(state is LibraryUiState.Ready)
+        assertEquals(2, (state as LibraryUiState.Ready).tracks.size)
+    }
+
+    @Test
+    fun refresh_invoked_once_on_permission_grant() = runTest(dispatcher) {
+        val model = vm(MutableStateFlow(emptyList()))
+        model.onPermissionResult(granted = true)
+        advanceUntilIdle()
+        assertEquals(1, refreshCount)
+    }
+}
