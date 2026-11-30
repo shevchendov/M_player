@@ -40,7 +40,7 @@ data class LibraryUiNav(
 
 /**
  * 曲库状态机:
- * PermissionDenied → 授权 → Loading → Ready(空库即 Ready(empty),UI 显示 NO TRACKS);
+ * PermissionDenied → 授权 → Loading → Ready(空库即 Ready(empty),UI 显示 暂无曲目);
  * Mode 切换换上游 flow;Activity 重建(VM 存活)不重复扫描;DB 故障进 Error。
  */
 class LibraryViewModel(

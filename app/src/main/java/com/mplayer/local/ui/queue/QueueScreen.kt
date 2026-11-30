@@ -39,7 +39,7 @@ class QueueViewModel(private val ops: QueueOps) {
 
 /**
  * 队列编辑页(设计 §6 草图③,spec F2 队列管理):
- * [正在播放] 标记、试播(点行切曲)、↑↓ 移动、[移除]、[清空队列] 二次点击确认;空态 EMPTY QUEUE。
+ * [正在播放] 标记、试播(点行切曲)、↑↓ 移动、[移除]、[清空队列] 二次点击确认;空态 队列为空。
  */
 @Composable
 fun QueueScreen(
@@ -65,7 +65,7 @@ fun QueueScreen(
                 onClick = onBack,
             )
             Text(
-                text = "QUEUE ${items.size}",
+                text = "队列 ${items.size}",
                 style = MplayerType.screenTitle,
                 color = c.ink,
                 modifier = Modifier.weight(1f),
@@ -94,7 +94,7 @@ fun QueueScreen(
                 verticalArrangement = Arrangement.Center,
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                Text(text = "EMPTY QUEUE", style = MplayerType.sectionTab, color = c.inkDim)
+                Text(text = "队列为空", style = MplayerType.sectionTab, color = c.inkDim)
             }
         } else {
             // 稳定 key(终审 M1):uri + 该 uri 的出现序次;同曲重复入队也不冲突,

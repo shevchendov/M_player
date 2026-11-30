@@ -207,7 +207,7 @@ fun LibraryScreen(
                     if (playlistsModel != null) {
                         PlaylistsScreen(model = playlistsModel, onOpenPlaylist = onOpenPlaylist)
                     } else {
-                        PaneMessage("NO PLAYLISTS")
+                        PaneMessage("暂无歌单")
                     }
                 } else {
                     when (val s = state) {
@@ -218,7 +218,7 @@ fun LibraryScreen(
 
                         LibraryUiState.Loading -> PaneMessage("[扫描中…]")
 
-                        LibraryUiState.Error -> PaneMessage("[ERROR]")
+                        LibraryUiState.Error -> PaneMessage("[扫描失败]")
 
                         is LibraryUiState.Ready -> {
                             val tracks = s.tracks
@@ -239,7 +239,7 @@ fun LibraryScreen(
                                     } else {
                                         // 一级页:分组列表
                                         if (tracks.isEmpty()) {
-                                            PaneMessage("NO TRACKS")
+                                            PaneMessage("暂无曲目")
                                         } else {
                                             val groups = LibraryGroups.group(tracks, m.groupBy)
                                             LazyColumn(
@@ -267,7 +267,7 @@ fun LibraryScreen(
                                 else -> {
                                     // 平铺乐库
                                     if (tracks.isEmpty()) {
-                                        PaneMessage("NO TRACKS")
+                                        PaneMessage("暂无曲目")
                                     } else {
                                         LazyColumn(
                                             Modifier.fillMaxSize(),
@@ -301,7 +301,7 @@ private fun GroupTrackListPane(
 ) {
     val c = MplayerTheme.colors
     if (tracks.isEmpty()) {
-        PaneMessage("NO TRACKS")
+        PaneMessage("暂无曲目")
         return
     }
     Column(Modifier.fillMaxSize()) {
@@ -358,7 +358,7 @@ private fun SearchPane(
                 },
                 singleLine = true,
                 placeholder = {
-                    Text(text = "SEARCH", style = MplayerType.sectionTab, color = c.inkDim)
+                    Text(text = "搜索", style = MplayerType.sectionTab, color = c.inkDim)
                 },
                 textStyle = MplayerType.trackTitle.copy(color = c.ink),
                 visualTransformation = VisualTransformation.None,
@@ -376,7 +376,7 @@ private fun SearchPane(
 
         val tracks = (state as? LibraryUiState.Ready)?.tracks ?: emptyList()
         if (tracks.isEmpty()) {
-            PaneMessage("NO MATCH")
+            PaneMessage("无匹配结果")
         } else {
             LazyColumn(
                 Modifier.fillMaxSize(),
@@ -405,7 +405,7 @@ private fun PermissionDeniedPane(onGrant: () -> Unit) {
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Text(
-            text = "PERMISSION DENIED",
+            text = "未授权存储权限",
             style = MplayerType.sectionTab,
             color = MplayerTheme.colors.inkDim,
         )

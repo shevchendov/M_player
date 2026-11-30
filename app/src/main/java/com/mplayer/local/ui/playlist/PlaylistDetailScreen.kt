@@ -78,7 +78,7 @@ fun PlaylistDetailScreen(
                 horizontalArrangement = androidx.compose.foundation.layout.Arrangement.Center,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(text = "EMPTY QUEUE", style = MplayerType.sectionTab, color = c.inkDim)
+                Text(text = "歌单为空", style = MplayerType.sectionTab, color = c.inkDim)
             }
         } else {
             LazyColumn(

@@ -58,7 +58,7 @@ fun PlaylistsScreen(
                 onValueChange = { newName = it },
                 singleLine = true,
                 placeholder = {
-                    Text(text = "NEW PLAYLIST NAME", style = MplayerType.sectionTab, color = c.inkDim)
+                    Text(text = "输入歌单名", style = MplayerType.sectionTab, color = c.inkDim)
                 },
                 textStyle = MplayerType.trackTitle.copy(color = c.ink),
                 colors = TextFieldDefaults.colors(
@@ -97,7 +97,7 @@ fun PlaylistsScreen(
 
         if (playlists.isEmpty()) {
             Row(Modifier.fillMaxWidth().padding(vertical = 32.dp), horizontalArrangement = androidx.compose.foundation.layout.Arrangement.Center) {
-                Text(text = "NO PLAYLISTS", style = MplayerType.sectionTab, color = c.inkDim)
+                Text(text = "暂无歌单", style = MplayerType.sectionTab, color = c.inkDim)
             }
         } else {
             LazyColumn(

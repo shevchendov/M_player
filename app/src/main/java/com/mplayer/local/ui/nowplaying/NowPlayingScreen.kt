@@ -95,7 +95,7 @@ fun NowPlayingScreen(
         // 标题区
         Column(Modifier.padding(vertical = 8.dp)) {
             Text(
-                text = state.title ?: "NO TRACK",
+                text = state.title ?: "暂无播放",
                 style = MplayerType.screenTitle,
                 color = c.ink,
             )
@@ -107,7 +107,7 @@ fun NowPlayingScreen(
             )
         }
 
-        // 歌词区(中间弹性高度;无歌词时 NO LYRICS 占位)
+        // 歌词区(中间弹性高度;无歌词时 暂无歌词 占位)
         LyricsPane(
             lyrics = lyrics,
             positionMs = state.positionMs,

@@ -119,7 +119,7 @@ class MainActivity : ComponentActivity() {
                             model = playlistsModel,
                             playlistName = playlists
                                 .firstOrNull { it.id == (route as Route.PlaylistDetail).playlistId }
-                                ?.name ?: "PLAYLIST",
+                                ?.name ?: "歌单",
                             onBack = { navigator.back() },
                             onPlayTrack = { tracks, index -> controller.playTracks(tracks, index) },
                         )

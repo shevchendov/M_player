@@ -10,7 +10,7 @@ sealed interface Lyrics {
  * 歌词来源解析(优先级:内嵌 > 同目录 .lrc,spec F3):
  * - 内嵌含有效时间轴 → Synced;无时间轴 → Plain(不再回落 .lrc);
  * - 内嵌缺失时查同目录 .lrc(GBK 降级由 LrcParser 处理);
- * - 两路皆无 → null(UI 显 NO LYRICS)。
+ * - 两路皆无 → null(UI 显 暂无歌词)。
  * lrcBytes 生产端注入:候选 = 同名.lrc 与 同标题.lrc。
  */
 class LyricsResolver(

@@ -45,14 +45,14 @@ fun activeLineIndex(lines: List<LrcLine>, positionMs: Long): Int {
 /**
  * 歌词区(设计 §6 草图②):
  * Synced → LazyColumn 逐行,当前行 ink 加粗 + 自动滚动(上下大 padding 近似居中);
- * Plain → 整段展示;无歌词 → 居中 NO LYRICS。
+ * Plain → 整段展示;无歌词 → 居中 暂无歌词。
  */
 @Composable
 fun LyricsPane(lyrics: Lyrics?, positionMs: Long, modifier: Modifier = Modifier) {
     val c = MplayerTheme.colors
     Box(modifier.fillMaxSize()) {
         when (lyrics) {
-            null -> CenteredMessage("NO LYRICS")
+            null -> CenteredMessage("暂无歌词")
 
             is Lyrics.Plain -> Text(
                 text = lyrics.text,
