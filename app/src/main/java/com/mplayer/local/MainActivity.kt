@@ -48,8 +48,8 @@ class MainActivity : ComponentActivity() {
                         tracksProvider = { ServiceLocator.database(appContext).trackDao().listAll() },
                         dao = ServiceLocator.database(appContext).playlistDao(),
                         entryDao = ServiceLocator.database(appContext).playlistEntryDao(),
-                        // Task 6 前过渡:整表加入队列 = 从头播放该表;Task 6 换 controller.enqueueAll
-                        enqueueAll = { tracks -> controller.playTracks(tracks, 0) },
+                        // 整表加入队列:追加到当前队列尾部,不打断播放
+                        enqueueAll = { tracks -> controller.enqueueAll(tracks) },
                     )
                 })
                 val playlists by playlistsModel.playlists.collectAsStateWithLifecycle(initialValue = emptyList())
@@ -69,6 +69,8 @@ class MainActivity : ComponentActivity() {
                         )
 
                         Route.NowPlaying -> NowPlayingScreen(
+                            state = playback,
+                            controller = controller,
                             onBack = { navigator.back() },
                         )
 

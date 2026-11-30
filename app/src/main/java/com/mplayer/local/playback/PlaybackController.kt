@@ -97,6 +97,60 @@ class PlaybackController(context: Context) {
     fun previous() { controller?.seekToPrevious() }
     fun seekTo(positionMs: Long) { controller?.seekTo(positionMs) }
 
+    /** 播放页轮询:主线程读当前位置写入 state(MediaController 仅主线程访问,台账裁决)。 */
+    fun refreshPosition() {
+        val c = controller ?: return
+        _state.value = _state.value.copy(
+            positionMs = c.currentPosition.coerceAtLeast(0),
+            durationMs = c.duration.coerceAtLeast(0),
+        )
+    }
+
+    /** 队列内移动(越界 no-op 不抛)。 */
+    fun moveItem(from: Int, to: Int) {
+        val c = controller ?: return
+        val count = c.mediaItemCount
+        if (from !in 0 until count || to !in 0 until count || from == to) return
+        c.moveMediaItem(from, to)
+    }
+
+    /** 删除队列指定位置(越界 no-op 不抛)。 */
+    fun removeAt(index: Int) {
+        val c = controller ?: return
+        if (index !in 0 until c.mediaItemCount) return
+        c.removeMediaItem(index)
+    }
+
+    /** 清空队列(停止播放)。 */
+    fun clear() {
+        val c = controller ?: return
+        c.stop()
+        c.clearMediaItems()
+    }
+
+    /** 追加到现有队列尾部,不打断当前播放;空列表 no-op。 */
+    fun enqueueAll(tracks: List<TrackEntity>) {
+        val c = controller ?: return
+        if (tracks.isEmpty()) return
+        val items = tracks.map { t ->
+            MediaItem.Builder()
+                .setUri(t.sourceUri)
+                .setMediaMetadata(
+                    MediaMetadata.Builder()
+                        .setTitle(t.title)
+                        .setArtist(t.artist)
+                        .build(),
+                )
+                .build()
+        }
+        c.addMediaItems(items)
+        if (!c.isPlaying) {
+            // 队列原本为空/停止态:从新段起点开始播
+            if (c.mediaItemCount == items.size) c.prepare()
+            c.play()
+        }
+    }
+
     private fun syncState(player: Player) {
         val item = player.currentMediaItem
         _state.value = PlaybackUiState(
