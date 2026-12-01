@@ -151,7 +151,7 @@ class OnlineViewModelTest {
         assertEquals(listOf("jamendo", "webdav", "custom"), s.sourceIds)
         assertEquals(listOf("Jamendo", "WebDAV", "自定义"), s.sourceNames)
         assertEquals("jamendo", s.selectedSourceId)
-        assertTrue(s.configured)
+        assertTrue(model.configured)
         assertNull(s.browsePath) // 搜索模式
         assertTrue(s.results.isEmpty())
         assertTrue(s.entries.isEmpty())
@@ -162,10 +162,22 @@ class OnlineViewModelTest {
         val model = newModel()
 
         model.selectSource("custom")
-        assertFalse(model.state.value.configured)
+        assertFalse(model.configured)
 
         model.selectSource("jamendo")
-        assertTrue(model.state.value.configured)
+        assertTrue(model.configured)
+    }
+
+    @Test
+    fun configured_is_live_after_settings_save_without_select_source() {
+        val model = newModel()
+        model.selectSource("custom")
+        assertFalse(model.configured)
+
+        // 模拟设置页保存 client_id 后返回在线 Tab:不经 selectSource,configured 应实时生效
+        custom.isConfigured = true
+
+        assertTrue(model.configured)
     }
 
     @Test
@@ -191,7 +203,7 @@ class OnlineViewModelTest {
         val b = awaitState(model) { it.entries.isNotEmpty() }
         assertEquals("", b.browsePath)
         assertTrue(b.results.isEmpty())
-        assertTrue(b.configured)
+        assertTrue(model.configured)
     }
 
     // ---------- 搜索 ----------
@@ -315,7 +327,7 @@ class OnlineViewModelTest {
             ),
             s.entries,
         )
-        assertTrue(s.configured)
+        assertTrue(model.configured)
     }
 
     @Test

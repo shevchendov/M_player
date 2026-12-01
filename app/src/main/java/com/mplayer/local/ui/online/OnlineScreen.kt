@@ -84,7 +84,7 @@ fun OnlinePane(
         }
         HorizontalRule()
 
-        if (!state.configured) {
+        if (!model.configured) {
             // 空态:未配置音源 [去设置]
             Column(
                 Modifier.fillMaxSize().padding(24.dp),

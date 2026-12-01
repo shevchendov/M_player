@@ -29,7 +29,6 @@ data class OnlineUiState(
     val sourceIds: List<String> = emptyList(),
     val sourceNames: List<String> = emptyList(),
     val selectedSourceId: String = "",
-    val configured: Boolean = false,
     val query: String = "",
     val searching: Boolean = false,
     val results: List<SourceTrack> = emptyList(),
@@ -76,6 +75,15 @@ class OnlineViewModel(
     val selectedCanDownload: Boolean
         get() = manager.byId(_state.value.selectedSourceId)?.canDownload ?: false
 
+    /**
+     * 选中源是否已配置(空态「未配置音源 [去设置]」用;与 [selectedCanDownload] 同款派生只读属性)。
+     * 实时求值:设置页 [保存] 后返回在线 Tab,无需重选源即为最新值。
+     * 重组正确性:该面板在进入 Tab 时必然重组,且 selectedSourceId 在 state 内
+     * (切源写 state → 触发重组 → getter 重算),读取时机与展示一致,无陈旧快照。
+     */
+    val configured: Boolean
+        get() = manager.byId(_state.value.selectedSourceId)?.isConfigured ?: false
+
     // ---------- 源选择 ----------
 
     /**
@@ -91,7 +99,6 @@ class OnlineViewModel(
         nextSearchPage = 0
         _state.value = _state.value.copy(
             selectedSourceId = id,
-            configured = source.isConfigured,
             searching = false,
             results = emptyList(),
             canLoadMore = false,
@@ -299,7 +306,6 @@ class OnlineViewModel(
                 sourceIds = sources.map { it.id },
                 sourceNames = sources.map { it.displayName },
                 selectedSourceId = first?.id ?: "",
-                configured = first?.isConfigured ?: false,
             )
         }
     }

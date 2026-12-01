@@ -2,7 +2,7 @@
 
 > 状态图例:✅ 已通过 | ⏳ 待执行 | ❌ 未通过(附缺陷说明) | N/A 本环境不适用
 > 环境:模拟器 test26(Android 8.0,API 26,minSdk 边界,swiftshader,1080x2208,无窗口)+ 本地 python 假服务(GENERIC 协议)
-> 自动化基线:单测 247/247 通过(28 个测试类)、lint abortOnError=true 通过、assembleDebug 通过(2026-12-01,分支 feature/m3-online-sources,HEAD 3fd1717)
+> 自动化基线:单测 252/252 通过(28 个测试类,含 M3-3 修复轮新增用例)、lint abortOnError=true 通过、assembleDebug 通过(2026-12-01,分支 feature/m3-online-sources,HEAD 7d2e232)
 > 假服务:`D:\Android\temp\m3_fake_server.py`(http.server,127.0.0.1:18765;`/search` `/url` `/lyric` + 3 首合法 WAV 直链;t001/t003 有歌词、t002 无;`m3_url_fail.flag` 文件可注入直链 404)
 
 ## 一、自定义音源配置(Task 7)
@@ -72,9 +72,12 @@
 3. **公共自建服务稳定性**:GENERIC 协议 e2e 用本地假服务验证;真实公网服务的签名时效/限流未覆盖。
 4. **手测偏差**:无(UI 自动化全部一次通过;唯一环境坑为模拟器网络未通过系统验证,见下)。
 5. **模拟器网络验证(M3-O2,环境项)**:模拟器默认网络 `everValidated=false`(captive portal 探测被墙),系统下载管理器 JobScheduler 因 `CONNECTIVITY` 约束不满足而永久 PENDING。经宿主起 204 探测服务 + `settings put global captive_portal_http_url/https_url http://10.0.2.2/generate_204` 后(本轮实测还需 `svc data disable/enable` 触发重探测)网络 VALIDATED,下载正常完成。属环境问题,非应用缺陷;真机不受影响。
-6. **直链明文 HTTP**:API 26 模拟器上自定义音源 http:// 明文直链可正常测试连接/播放/下载(targetSdk 36 的 cleartext 默认禁用策略在 API 26 平台实测未拦截);API 28+ 设备/模拟器上 `http://` 自建源是否可用未验证,建议真机回归时关注。
+6. **直链明文 HTTP**:已在 manifest 声明 `usesCleartextTraffic` 放行 http:// 自建源;API 26 实测通过,API 28+ 真机待回归。
 7. **恢复态直链失效即显错误条(M3-O1)**:断点恢复/自动切曲时直链留到播放期解析,直链失效(过期/404)则用户未操作即见「播放失败 [重试]」;[重试] 重解析直链即恢复播放。设计权衡(解析时机)非缺陷,交互可在后续迭代优化。
-8. **公共目录下载的存储权限(API 26~29)**:实测 DownloadProvider 对 `setDestinationInExternalPublicDir` 落点强制校验**调用方** `WRITE_EXTERNAL_STORAGE`(任务书原假设「无需存储权限」在该平台不成立)。已:manifest 声明(maxSdkVersion=29)+ 乐库首启与 READ 同组一并申请。API 30+ 设备该权限被分区存储截断,公共目录下载行为未验证,真机回归时关注。
+8. **公共目录下载的存储权限(API 26~29)**:实测 DownloadProvider 对 `setDestinationInExternalPublicDir` 落点强制校验**调用方** `WRITE_EXTERNAL_STORAGE`(任务书原假设「无需存储权限」在该平台不成立)。已:manifest 声明(maxSdkVersion=29)+ 乐库首启与 READ 同组一并申请。API 30+ 设备该权限被分区存储截断,公共目录下载行为未验证,真机回归时关注。API 28~29 真机的公共目录下载授权/落点行为未回归(申请路径已实现)。
+9. **(Jamendo 兜底)**「Jamendo 混合兜底搜索:官方 /tracks 过滤服务端失效期间,搜索结果来自 namesearch 艺人/歌单内嵌曲目(每页 ≤3 集合 × 10 首),非全文匹配;平台恢复后自动回到官方全文结果。官方接口返回错误体时表现为『暂无结果』。」
+10. **(合成直链)**「Jamendo 缓存未命中曲目:播放用免签合成直链(prod-1.storage.jamendo.com);下载因许可标记不可知提示『该曲目不支持下载』,重新搜索到该曲后可下载;未知 trackId 亦走合成直链,失效表现为『播放失败』错误条(不再单独提示『曲目不存在』)。」
+11. **(进程死亡边界)**「下载在应用进程死亡期间完成时,本应用不触发 MediaScanner 扫描,需等系统扫描/重启后入库。」
 
 ## 执行记录
 
@@ -82,6 +85,8 @@
 | --- | --- | --- | --- |
 | 2026-12-01 | 模拟器 test26(API 26)+ 本地 python 假服务 | 14 项通过,2 项未通过(M3-1/M3-2),1 项观察 | BUG M3-1、M3-2 |
 | 2026-12-01 | 同环境,修复后定向复验 | M3-1/M3-2 复验通过(16 项全过),见「缺陷清单」 | 已闭环 |
+
+- v1→v2 快照兼容以单测覆盖(QueueSnapshotCodecTest / QueueRestoreTest),旧 APK 升级实测 deferred。
 
 ### 实测明细(2026-12-01)
 
