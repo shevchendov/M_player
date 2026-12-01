@@ -288,10 +288,10 @@ class OnlineViewModel(
         }
     }
 
-    /** UI 展示完单次提示后调用,清空 toast。 */
+    /** UI 展示完单次提示后调用,清空 toast(原子 CAS 更新:普通读改写会被 IO 侧 update 并发回滚,丢进度合并)。 */
     fun consumeToast() {
         if (_state.value.toast != null) {
-            _state.value = _state.value.copy(toast = null)
+            _state.update { it.copy(toast = null) }
         }
     }
 
