@@ -8,8 +8,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextField
-import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -18,11 +16,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mplayer.local.data.source.custom.CustomApiProfile
+import com.mplayer.local.ui.components.MplayerTextField
 import com.mplayer.local.ui.components.TapText
 import com.mplayer.local.ui.theme.HorizontalRule
 import com.mplayer.local.ui.theme.MplayerTheme
@@ -174,7 +171,8 @@ private fun SectionHeader(title: String) {
     )
 }
 
-/** 输入框:样式对齐 LibraryScreen 搜索框(纸底 + 墨线,monospace);密码型打点遮蔽。 */
+/** 输入框:样式对齐 LibraryScreen 搜索框(纸底 + 墨线,monospace);密码型打点遮蔽。
+ * 壳层已换共享 [MplayerTextField](焦点获取主动补发 IME 弹出,修复偶发弹不出键盘)。 */
 @Composable
 private fun LabeledField(
     label: String,
@@ -182,22 +180,11 @@ private fun LabeledField(
     onValueChange: (String) -> Unit,
     password: Boolean = false,
 ) {
-    val c = MplayerTheme.colors
-    TextField(
+    MplayerTextField(
         value = value,
         onValueChange = onValueChange,
-        singleLine = true,
-        label = { Text(text = label, style = MplayerType.trackMeta, color = c.inkDim) },
-        textStyle = MplayerType.trackTitle.copy(color = c.ink),
-        visualTransformation =
-            if (password) PasswordVisualTransformation() else VisualTransformation.None,
-        colors = TextFieldDefaults.colors(
-            focusedContainerColor = c.paper,
-            unfocusedContainerColor = c.paper,
-            focusedIndicatorColor = c.ink,
-            unfocusedIndicatorColor = c.inkDim,
-            cursorColor = c.ink,
-        ),
+        label = { Text(text = label, style = MplayerType.trackMeta, color = MplayerTheme.colors.inkDim) },
+        password = password,
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp),

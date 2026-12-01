@@ -27,8 +27,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextField
-import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -40,7 +38,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -55,6 +52,7 @@ import com.mplayer.local.data.scanner.SongDeleteOutcome
 import com.mplayer.local.data.source.SourceTrack
 import com.mplayer.local.ui.components.BottomListPadding
 import com.mplayer.local.ui.components.TapText
+import com.mplayer.local.ui.components.MplayerTextField
 import com.mplayer.local.ui.components.TrackRow
 import com.mplayer.local.ui.online.OnlinePane
 import com.mplayer.local.ui.online.OnlineViewModel
@@ -541,25 +539,15 @@ private fun SearchPane(
                 color = c.ink,
                 onClick = onClose,
             )
-            TextField(
+            MplayerTextField(
                 value = query,
                 onValueChange = {
                     query = it
                     onQueryChange(it)
                 },
-                singleLine = true,
                 placeholder = {
                     Text(text = "搜索", style = MplayerType.sectionTab, color = c.inkDim)
                 },
-                textStyle = MplayerType.trackTitle.copy(color = c.ink),
-                visualTransformation = VisualTransformation.None,
-                colors = TextFieldDefaults.colors(
-                    focusedContainerColor = c.paper,
-                    unfocusedContainerColor = c.paper,
-                    focusedIndicatorColor = c.ink,
-                    unfocusedIndicatorColor = c.inkDim,
-                    cursorColor = c.ink,
-                ),
                 modifier = Modifier.fillMaxWidth(),
             )
         }

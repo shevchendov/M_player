@@ -21,8 +21,6 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextField
-import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -31,7 +29,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mplayer.local.data.source.SourceEntry
@@ -40,6 +37,7 @@ import com.mplayer.local.ui.components.BottomListPadding
 import com.mplayer.local.ui.components.CheckIcon
 import com.mplayer.local.ui.components.DownloadIcon
 import com.mplayer.local.ui.components.MinTouchSize
+import com.mplayer.local.ui.components.MplayerTextField
 import com.mplayer.local.ui.components.PauseIcon
 import com.mplayer.local.ui.components.PlayIcon
 import com.mplayer.local.ui.components.RevealableRow
@@ -177,22 +175,12 @@ private fun SearchPane(
             Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            TextField(
+            MplayerTextField(
                 value = state.query,
                 onValueChange = model::setQuery,
-                singleLine = true,
                 placeholder = {
                     Text(text = "搜索在线音乐", style = MplayerType.sectionTab, color = c.inkDim)
                 },
-                textStyle = MplayerType.trackTitle.copy(color = c.ink),
-                visualTransformation = VisualTransformation.None,
-                colors = TextFieldDefaults.colors(
-                    focusedContainerColor = c.paper,
-                    unfocusedContainerColor = c.paper,
-                    focusedIndicatorColor = c.ink,
-                    unfocusedIndicatorColor = c.inkDim,
-                    cursorColor = c.ink,
-                ),
                 modifier = Modifier.weight(1f),
             )
             TapText(

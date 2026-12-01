@@ -10,8 +10,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextField
-import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -23,6 +21,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mplayer.local.data.db.PlaylistEntity
 import com.mplayer.local.ui.components.BottomListPadding
+import com.mplayer.local.ui.components.MplayerTextField
 import com.mplayer.local.ui.components.TapText
 import com.mplayer.local.ui.theme.HorizontalRule
 import com.mplayer.local.ui.theme.MplayerTheme
@@ -53,21 +52,12 @@ fun PlaylistsScreen(
             Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            TextField(
+            MplayerTextField(
                 value = newName,
                 onValueChange = { newName = it },
-                singleLine = true,
                 placeholder = {
                     Text(text = "输入歌单名", style = MplayerType.sectionTab, color = c.inkDim)
                 },
-                textStyle = MplayerType.trackTitle.copy(color = c.ink),
-                colors = TextFieldDefaults.colors(
-                    focusedContainerColor = c.paper,
-                    unfocusedContainerColor = c.paper,
-                    focusedIndicatorColor = c.ink,
-                    unfocusedIndicatorColor = c.inkDim,
-                    cursorColor = c.ink,
-                ),
                 modifier = Modifier.weight(1f),
             )
         }
@@ -186,18 +176,9 @@ private fun PlaylistRenameRow(initial: String, onDone: (String) -> Unit) {
         Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        TextField(
+        MplayerTextField(
             value = value,
             onValueChange = { value = it },
-            singleLine = true,
-            textStyle = MplayerType.trackTitle.copy(color = c.ink),
-            colors = TextFieldDefaults.colors(
-                focusedContainerColor = c.paper,
-                unfocusedContainerColor = c.paper,
-                focusedIndicatorColor = c.ink,
-                unfocusedIndicatorColor = c.inkDim,
-                cursorColor = c.ink,
-            ),
             modifier = Modifier.weight(1f),
         )
         TapText(
