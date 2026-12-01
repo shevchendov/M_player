@@ -7,6 +7,7 @@ import com.mplayer.local.data.source.SourceConfigStore
 import com.mplayer.local.data.source.SourceException
 import com.mplayer.local.data.source.SourceTrack
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.SerializationException
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -187,6 +188,31 @@ class JamendoSourceTest {
     }
 
     @Test
+    fun search_invalid_json_wraps_as_source_exception() = runTest {
+        transport.scripts["&search="] = 200 to GATEWAY_HTML_BODY
+        try {
+            source.search("周杰伦", 0)
+            fail("应抛 SourceException")
+        } catch (e: SourceException) {
+            assertEquals("解析失败", e.message)
+            // 原始解析异常保留为 cause
+            assertTrue(e.cause is SerializationException)
+        }
+    }
+
+    @Test
+    fun resolvePlayUrl_invalid_json_wraps_as_source_exception() = runTest {
+        transport.scripts["&id="] = 200 to GATEWAY_HTML_BODY
+        try {
+            source.resolvePlayUrl("42")
+            fail("应抛 SourceException")
+        } catch (e: SourceException) {
+            assertEquals("解析失败", e.message)
+            assertTrue(e.cause is SerializationException)
+        }
+    }
+
+    @Test
     fun not_configured_throws_before_any_request() = runTest {
         store.jamendoClientId = ""
         assertFalse(source.isConfigured)
@@ -276,5 +302,8 @@ class JamendoSourceTest {
 
         /** results 为空:曲目不存在 / 搜索无结果。 */
         val EMPTY_RESULTS_JSON = """{"headers":{"status":"success"},"results":[]}"""
+
+        /** 网关/代理劫持场景:HTTP 200 但响应体不是合法 JSON。 */
+        val GATEWAY_HTML_BODY = """<html><body>502 Bad Gateway</body></html>"""
     }
 }

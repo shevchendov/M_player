@@ -5,6 +5,7 @@ import com.mplayer.local.data.source.SearchableSource
 import com.mplayer.local.data.source.SourceConfigStore
 import com.mplayer.local.data.source.SourceException
 import com.mplayer.local.data.source.SourceTrack
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -73,12 +74,23 @@ class JamendoSource(
         return first
     }
 
-    /** 解析响应根:取 results[] 为曲目列表(字段缺失或空数组 → 空列表)。 */
+    /**
+     * 解析响应根:取 results[] 为曲目列表(字段缺失或空数组 → 空列表)。
+     * 响应体非法 JSON(代理劫持页、网关半截响应等)→ SourceException("解析失败"),
+     * 避免解析异常绕过统一中文错误映射逃逸到上层。
+     */
     private fun parseRoot(body: String): List<CachedJamendoTrack> =
-        Json.parseToJsonElement(body)
-            .jsonObject["results"]?.jsonArray
-            ?.map { parseTrack(it.jsonObject) }
-            ?: emptyList()
+        try {
+            Json.parseToJsonElement(body)
+                .jsonObject["results"]?.jsonArray
+                ?.map { parseTrack(it.jsonObject) }
+                ?: emptyList()
+        } catch (e: SerializationException) {
+            throw SourceException("解析失败", e)
+        } catch (e: IllegalArgumentException) {
+            // jsonPrimitive/jsonArray 对非预期 JSON 类型抛 IllegalArgumentException
+            throw SourceException("解析失败", e)
+        }
 
     /** 动态取字段解析单首曲目;duration 为秒(缺失按 0),null 值按空串。 */
     private fun parseTrack(obj: JsonObject): CachedJamendoTrack {
