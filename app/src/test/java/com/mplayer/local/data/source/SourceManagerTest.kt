@@ -1,11 +1,17 @@
 package com.mplayer.local.data.source
 
+import android.content.Context
+import androidx.test.core.app.ApplicationProvider
+import com.mplayer.local.data.source.webdav.WebDavSource
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
 
+@RunWith(RobolectricTestRunner::class)
 class SourceManagerTest {
 
     /** 记录收到的 trackId,供路由断言。 */
@@ -83,5 +89,23 @@ class SourceManagerTest {
     @Test(expected = SourceException::class)
     fun unknown_source_throws() = runTest {
         manager.resolvePlayUrlFor("nope", "42")
+    }
+
+    /** 不触网的空 transport:仅用于生产构造的注册验证。 */
+    private class NoopTransport : HttpTransport {
+        override fun execute(request: HttpTransport.Request) =
+            HttpTransport.Response(code = 200, body = ByteArray(0))
+    }
+
+    @Test
+    fun production_constructor_registers_webdav_second() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        context.getSharedPreferences("source_config", Context.MODE_PRIVATE)
+            .edit()
+            .clear()
+            .apply()
+        val manager = SourceManager(SourceConfigStore(context), NoopTransport())
+        assertEquals(listOf("jamendo", "webdav", "custom"), manager.all.map { it.id })
+        assertTrue(manager.byId("webdav") is WebDavSource)
     }
 }
