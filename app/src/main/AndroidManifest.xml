@@ -20,11 +20,14 @@
     <!-- 在线音源播放 / 下载(M3) -->
     <uses-permission android:name="android.permission.INTERNET" />
 
+    <!-- 明文放行(usesCleartextTraffic):自建源(WebDAV/自定义 API)即 http://192.168.x.x 场景,
+         targetSdk 28+ 平台默认禁明文,不声明则 API 28+ 真机全部「网络错误」;产品前提为用户自配的内网源 -->
     <application
         android:allowBackup="true"
         android:label="@string/app_name"
         android:supportsRtl="true"
-        android:theme="@style/Theme.Mplayer">
+        android:theme="@style/Theme.Mplayer"
+        android:usesCleartextTraffic="true">
 
         <activity
             android:name=".MainActivity"
