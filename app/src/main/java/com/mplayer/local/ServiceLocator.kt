@@ -59,13 +59,18 @@ object ServiceLocator {
     /**
      * 在线伪 uri 解析器单例(M3 Task 5):PlaybackService 的 ResolvingDataSource 播放期取用;
      * T7 音源设置变更后调 [OnlineUriResolver.clearCache] 失效直链缓存。
+     * 评审 round 1 Important #1:applicationContext 必须在**闭包外**解析——
+     * 闭包存活于进程级单例,捕获原始 context 参数会永久滞留首个 PlaybackService。
      */
     fun onlineUriResolver(context: Context): OnlineUriResolver =
         onlineUriResolver ?: synchronized(this) {
-            onlineUriResolver ?: OnlineUriResolver(
-                resolve = { sourceId, trackId ->
-                    sourceManager(context).resolvePlayUrlFor(sourceId, trackId)
-                },
-            ).also { onlineUriResolver = it }
+            onlineUriResolver ?: run {
+                val appContext = context.applicationContext
+                OnlineUriResolver(
+                    resolve = { sourceId, trackId ->
+                        sourceManager(appContext).resolvePlayUrlFor(sourceId, trackId)
+                    },
+                ).also { onlineUriResolver = it }
+            }
         }
 }

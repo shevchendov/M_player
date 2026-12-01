@@ -9,6 +9,7 @@ import androidx.media3.common.Player
 import androidx.media3.common.PlaybackException
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
+import com.mplayer.local.ServiceLocator
 import com.mplayer.local.data.db.TrackEntity
 import com.mplayer.local.data.source.OnlineTrackId
 import com.mplayer.local.data.source.SourceTrack
@@ -80,7 +81,11 @@ interface QueueOps {
  * UI → 播放服务的桥(MediaController,设计 F2):
  * UI 层不感知 ExoPlayer,只依赖本类签名。
  */
-class PlaybackController(context: Context) : QueueOps {
+class PlaybackController(
+    context: Context,
+    /** 播放错误时的直链缓存逐出动作;测试注入 fake,生产缺省 null → 走 ServiceLocator 单例(见 handlePlayerError)。 */
+    private val clearUrlCacheOnError: (() -> Unit)? = null,
+) : QueueOps {
 
     private val appContext = context.applicationContext
     private var controller: MediaController? = null
@@ -119,13 +124,26 @@ class PlaybackController(context: Context) : QueueOps {
 
         /** 解析/加载失败(在线直链失效等)→ 置错误态;不自动跳曲,由用户决定重试(Task 8 错误条)。 */
         override fun onPlayerError(error: PlaybackException) {
-            _state.value = _state.value.copy(playbackError = "播放失败")
+            handlePlayerError()
         }
 
         @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
         override fun onMetadata(metadata: Metadata) {
             _embeddedLyrics.value = EmbeddedLyricsReader.extract(metadata)
         }
+    }
+
+    /**
+     * 播放错误统一处理(listener.onPlayerError 一行委托,测试可直接打本入口):
+     * 1. 逐出在线直链缓存——解析成功但直链本身 404/过期时,坏 URL 坐在 TTL 缓存里,
+     *    retryCurrent 在 10 分钟窗口内会确定性复用;逐出后下次播放必然重新解析
+     *    (评审 round 1 Important #2;代价:错误后一次额外网络请求);
+     * 2. 置错误态"播放失败"。
+     */
+    internal fun handlePlayerError() {
+        if (clearUrlCacheOnError != null) clearUrlCacheOnError()
+        else ServiceLocator.onlineUriResolver(appContext).clearCache()
+        _state.value = _state.value.copy(playbackError = "播放失败")
     }
 
     private fun clearPlaybackError() {
