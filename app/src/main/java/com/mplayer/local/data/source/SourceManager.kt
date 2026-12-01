@@ -1,5 +1,6 @@
 package com.mplayer.local.data.source
 
+import com.mplayer.local.data.source.custom.CustomApiSource
 import com.mplayer.local.data.source.jamendo.JamendoSource
 
 /**
@@ -40,14 +41,14 @@ class SourceManager internal constructor(
         /**
          * 生产默认音源表,固定顺序 [jamendo, webdav, custom](UI 按此顺序展示)。
          *
-         * jamendo 已落地注册(Task 2);webdav / custom 待 Task 3/4 落地后
-         * 在对应注释位置补齐,占位顺序保持不变。
+         * jamendo(Task 2)/ custom(Task 3)已落地注册;
+         * webdav 待 Task 4 落地后在占位注释处补齐,占位顺序保持不变。
          */
         private fun defaultSources(store: SourceConfigStore, transport: HttpTransport): List<MusicSource> =
             listOf(
                 JamendoSource(store, transport),
-                // Task 3:WebDavSource(store, transport),
-                // Task 4:CustomApiSource(store, transport),
+                // Task 4:WebDavSource(store, transport),
+                CustomApiSource(store, transport),
             )
     }
 }
