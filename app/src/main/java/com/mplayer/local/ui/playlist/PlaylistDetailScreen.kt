@@ -87,15 +87,21 @@ fun PlaylistDetailScreen(
                 contentPadding = PaddingValues(bottom = BottomListPadding),
             ) {
                 itemsIndexed(rows) { i, (entry, track) ->
-                    TrackRow(i, track, onClick = { onPlayTrack(tracks, i) }) {
-                        TapText(
-                            text = "[移出]",
-                            style = MplayerType.sectionTab,
-                            color = c.inkDim,
-                            onClick = { model.removeEntry(playlistId, entry.entry.trackId) },
-                            modifier = Modifier.padding(start = 12.dp),
-                        )
-                    }
+                    // trailing 显式命名:TrackRow 末参现是 onDelete(长按删除),尾随 lambda 会被误绑
+                    TrackRow(
+                        i,
+                        track,
+                        onClick = { onPlayTrack(tracks, i) },
+                        trailing = {
+                            TapText(
+                                text = "[移出]",
+                                style = MplayerType.sectionTab,
+                                color = c.inkDim,
+                                onClick = { model.removeEntry(playlistId, entry.entry.trackId) },
+                                modifier = Modifier.padding(start = 12.dp),
+                            )
+                        },
+                    )
                     HorizontalRule()
                 }
             }

@@ -15,22 +15,12 @@ import com.mplayer.local.data.source.webdav.WebDavSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-
-/**
- * 双击确认武装目标(删除专用;取消已由「直按即暂停」取代):行尾 ✓ 第一次点击只「武装」不执行,
- * 3 秒内(VM 构造参数可注入)第二击同目标才真正执行;超时自动解除。
- * 后续版本将改为长按删除,届时本机制退役。
- */
-data class ArmedConfirm(
-    val key: String,
-)
 
 /**
  * 行尾下载条目的 UI 形态:[percent] = 0..99 展示百分比(总量未知报 0),
@@ -51,8 +41,6 @@ data class DownloadUi(
  *   [OnlineViewModel.refreshProgress] 消费:移除条目 + toast,从不入库展示;
  * - [downloadedKeys] 已下载登记键集(持久登记表,init 装载 + 完成合并同步):
  *   行尾「✓ 已下载」与防重复下载守卫用;
- * - [armedConfirm] 双击确认武装目标(删除,3 秒超时自动解除):✓ 第一次点击只武装并提示
- *   「再点一次」,第二击才真正执行,防误触。
  */
 data class OnlineUiState(
     val sourceIds: List<String> = emptyList(),
@@ -68,7 +56,6 @@ data class OnlineUiState(
     val toast: String? = null,
     val downloadItems: Map<String, DownloadUi> = emptyMap(),
     val downloadedKeys: Set<String> = emptySet(),
-    val armedConfirm: ArmedConfirm? = null,
 )
 
 /**
@@ -85,10 +72,11 @@ data class OnlineUiState(
  *   → 0%,[refreshProgress] 每秒轮询下载器快照刷新百分比与暂停态,终态消费为
  *   「下载完成/下载失败」toast;行尾多态(⬇ → 百分比+⏸ → ▶ 暂停 → ✓),已下载键经
  *   [downloadAt] 守卫防重复下载;失败键回 ⬇ 后再点 = 断点续传(下载器行为,VM 无感);
- * - 暂停/续传:[pauseTap] 直按即暂停(无双击确认,只提交意图,行尾翻转由轮询合并);
+ * - 暂停/续传:[pauseTap] 直按即暂停(只提交意图,行尾翻转由轮询合并);
  *   [resumeTap] 仅对暂停行生效,曲目解析同 [downloadAt];
- * - 删除(双击确认,直到后续版本改长按):[downloadedTap] 第一击武装 [ArmedConfirm] 并提示,
- *   第二击经 IO 执行注入的 deleteDownloaded,3 秒不点自动解除([confirmTimeoutMs] 可注入)。
+ * - 删除(Round B 长按删除):长按已下载行 → UI 行内滑出「删除」按钮 → 点按进
+ *   [deleteDownloadedRow] 单击执行(旧「双击确认武装」已随本轮退役);展开/收起是
+ *   纯组合状态(pane 级 revealedKey),不进 VM。
  *
  * 依赖全部以 lambda/对象注入:UI 线程只读写状态,网络在 IO 协程。
  */
@@ -106,8 +94,6 @@ class OnlineViewModel(
     private val pauseDownload: (String) -> Unit = {},
     /** 删除已下载注入点(按进度键,返回是否成功):默认恒失败(✓ 保留)。 */
     private val deleteDownloaded: (String) -> Boolean = { false },
-    /** 双击确认武装有效期(单测注入):超时自动解除武装。 */
-    private val confirmTimeoutMs: Long = CONFIRM_TIMEOUT_MS,
 ) : ViewModel() {
 
     private val _state = MutableStateFlow(initialState(manager))
@@ -361,44 +347,28 @@ class OnlineViewModel(
     }
 
     /**
-     * 行尾「✓(已下载)」点击 —— 删除文件,双击确认(直到后续版本改长按):
+     * 长按行滑出的「删除」按钮点按(Round B)—— 删除已下载文件,单击执行(旧双击确认退役):
      * - 守卫:键不在 [OnlineUiState.downloadedKeys] = 行未下载 → no-op;
-     * - 第一击:武装 [ArmedConfirm](key) + toast「再点一次删除文件」+ 超时自动解除;
-     * - 第二击:解除武装后 IO 执行注入的 deleteDownloaded —— 成功 → 撤 ✓ + toast「已删除」;
-     *   失败/抛异常 → toast「删除失败」且 **✓ 保留**(登记与文件现状一致,可再点重试或
-     *   走系统文件管理器);无论成败武装均已解除。
+     * - IO 执行注入的 deleteDownloaded(登记三级阶梯)—— 成功 → 撤 ✓ + toast「已删除」;
+     *   失败/抛异常 → toast「删除失败」且 **✓ 保留**(登记与文件现状一致,可再删或走
+     *   系统文件管理器)。展开态收起由 UI 侧处理(纯组合状态,VM 不管)。
      */
-    fun downloadedTap(key: String) {
+    fun deleteDownloadedRow(key: String) {
         if (key !in _state.value.downloadedKeys) return // 行未下载:no-op
-        val armed = ArmedConfirm(key)
-        if (_state.value.armedConfirm == armed) {
-            _state.update { it.copy(armedConfirm = null) }
-            viewModelScope.launch(Dispatchers.IO) {
-                val deleted = try {
-                    deleteDownloaded(key)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    false
-                }
-                _state.update { st ->
-                    st.copy(
-                        downloadedKeys = if (deleted) st.downloadedKeys - key else st.downloadedKeys,
-                        toast = if (deleted) TOAST_DELETED else TOAST_DELETE_FAILED,
-                    )
-                }
+        viewModelScope.launch(Dispatchers.IO) {
+            val deleted = try {
+                deleteDownloaded(key)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                false
             }
-        } else {
-            _state.update { it.copy(armedConfirm = armed, toast = TOAST_ARM_DELETE) }
-            armTimeoutTask(armed)
-        }
-    }
-
-    /** 武装超时解除:到期**比对后清除** —— 期间用户已点第二击(武装已清)或换了目标则不动。 */
-    private fun armTimeoutTask(armed: ArmedConfirm) {
-        viewModelScope.launch {
-            delay(confirmTimeoutMs)
-            _state.update { if (it.armedConfirm == armed) it.copy(armedConfirm = null) else it }
+            _state.update { st ->
+                st.copy(
+                    downloadedKeys = if (deleted) st.downloadedKeys - key else st.downloadedKeys,
+                    toast = if (deleted) TOAST_DELETED else TOAST_DELETE_FAILED,
+                )
+            }
         }
     }
 
@@ -562,12 +532,8 @@ class OnlineViewModel(
         const val TOAST_NOT_ALLOWED = "该曲目不支持下载"
         const val TOAST_FAILED = "下载失败"
         const val TOAST_DONE = "下载完成"
-        const val TOAST_ARM_DELETE = "再点一次删除文件"
         const val TOAST_DELETED = "已删除"
         const val TOAST_DELETE_FAILED = "删除失败"
-
-        /** 双击确认武装有效期:3 秒内第二击生效,超时自动解除(删除专用)。 */
-        const val CONFIRM_TIMEOUT_MS = 3_000L
 
         fun initialState(manager: SourceManager): OnlineUiState {
             val sources = manager.all

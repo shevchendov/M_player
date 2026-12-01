@@ -49,6 +49,10 @@ class LibraryGroupingTest {
         override fun byAlbum(): Flow<List<TrackEntity>> = flow
         override fun byFolder(): Flow<List<TrackEntity>> = flow
         override suspend fun search(q: String): List<TrackEntity> = hits.first()
+
+        override suspend fun deleteById(id: Long) {
+            // 长按删除收尾(本测试不触达,占位实现)
+        }
     }
 
     private fun track(

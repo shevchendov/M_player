@@ -158,7 +158,7 @@ class OnlineViewModelTest {
         Dispatchers.resetMain()
     }
 
-    private fun newModel(confirmTimeoutMs: Long = 3_000L): OnlineViewModel = OnlineViewModel(
+    private fun newModel(): OnlineViewModel = OnlineViewModel(
         manager = manager,
         playSource = { tracks, index -> played = tracks to index },
         download = { track, key -> fakeDownload(track, key) },
@@ -170,7 +170,6 @@ class OnlineViewModelTest {
             deleteCalls += key
             deleteResult
         },
-        confirmTimeoutMs = confirmTimeoutMs,
     )
 
     /** 轮询等待条件成立(withContext(IO) 为真实线程;超时返回最后一次状态)。 */
@@ -786,49 +785,53 @@ class OnlineViewModelTest {
         assertTrue(model.state.value.downloadItems.isEmpty())
     }
 
-    // ---------- 删除(双击确认,直到后续版本改长按) ----------
+    // ---------- 删除(Round B 长按行 → 行内「删除」按钮,单击执行) ----------
 
     @Test
-    fun delete_tap_first_arms_without_invoking_delete() {
+    fun delete_download_row_true_path_removes_checkmark_and_toasts_deleted() {
         fakeDownloadedKeys += "jamendo:1"
         val model = newModel()
         awaitState(model) { it.downloadedKeys.isNotEmpty() } // 装载屏障
 
-        model.downloadedTap("jamendo:1")
+        model.deleteDownloadedRow("jamendo:1")
 
-        val s = model.state.value
-        assertEquals(ArmedConfirm("jamendo:1"), s.armedConfirm)
-        assertEquals("再点一次删除文件", s.toast)
-        assertTrue(deleteCalls.isEmpty())
-    }
-
-    @Test
-    fun delete_tap_second_true_path_removes_checkmark_and_toasts_deleted() {
-        fakeDownloadedKeys += "jamendo:1"
-        val model = newModel()
-        awaitState(model) { it.downloadedKeys.isNotEmpty() } // 装载屏障
-        model.downloadedTap("jamendo:1") // 第一击:武装
-
-        model.downloadedTap("jamendo:1") // 第二击:执行
-
-        val s = awaitState(model) { it.toast != null && it.armedConfirm == null }
+        val s = awaitState(model) { it.toast != null }
         assertEquals("已删除", s.toast)
         assertTrue(s.downloadedKeys.isEmpty()) // ✓ 撤下
         assertEquals(listOf("jamendo:1"), deleteCalls)
     }
 
     @Test
-    fun delete_tap_false_path_keeps_checkmark_and_toasts_failed() {
+    fun delete_download_row_false_path_keeps_checkmark_and_toasts_failed() {
         fakeDownloadedKeys += "jamendo:1"
         deleteResult = false
         val model = newModel()
         awaitState(model) { it.downloadedKeys.isNotEmpty() }
-        model.downloadedTap("jamendo:1")
 
-        model.downloadedTap("jamendo:1") // 第二击:删除失败
+        model.deleteDownloadedRow("jamendo:1")
 
-        // 诚实失败:✓ 保留(登记与文件现状一致)、武装解除、提示可走系统文件管理器
-        val s = awaitState(model) { it.toast != null && it.armedConfirm == null }
+        // 诚实失败:✓ 保留(登记与文件现状一致),提示可走系统文件管理器
+        val s = awaitState(model) { it.toast != null }
+        assertEquals("删除失败", s.toast)
+        assertEquals(setOf("jamendo:1"), s.downloadedKeys)
+    }
+
+    @Test
+    fun delete_download_row_throwing_injection_converges_to_failed_toast() {
+        fakeDownloadedKeys += "jamendo:1"
+        val model = OnlineViewModel(
+            manager = manager,
+            playSource = { _, _ -> },
+            download = { _, _ -> TrackDownloader.Result.STARTED },
+            downloadedKeys = { fakeDownloadedKeys.toSet() },
+            deleteDownloaded = { error("boom") },
+        )
+        awaitState(model) { it.downloadedKeys.isNotEmpty() }
+
+        model.deleteDownloadedRow("jamendo:1")
+
+        // 注入点意外抛出:收敛为失败 toast,✓ 保留,绝不崩
+        val s = awaitState(model) { it.toast != null }
         assertEquals("删除失败", s.toast)
         assertEquals(setOf("jamendo:1"), s.downloadedKeys)
     }
@@ -839,31 +842,11 @@ class OnlineViewModelTest {
         val model = newModel()
         startDownloadOfFirstResult(model) // jamendo:1 在下载中,未下载完成
 
-        model.downloadedTap("jamendo:1") // 该键不在 downloadedKeys → no-op
+        model.deleteDownloadedRow("jamendo:1") // 该键不在 downloadedKeys → no-op
         model.pauseTap("别的键") // 不在下载条目 → no-op
 
-        assertNull(model.state.value.armedConfirm)
+        assertTrue(model.state.value.toast == null)
         assertTrue(pauseCalls.isEmpty())
-        assertTrue(deleteCalls.isEmpty())
-    }
-
-    @Test
-    fun armed_delete_confirm_expires_after_timeout_without_invoking_action() {
-        fakeDownloadedKeys += "jamendo:1"
-        val model = newModel(confirmTimeoutMs = 1L)
-        awaitState(model) { it.downloadedKeys.isNotEmpty() }
-        model.downloadedTap("jamendo:1")
-        assertEquals(ArmedConfirm("jamendo:1"), model.state.value.armedConfirm)
-
-        // 超时协程走 Main 测试调度器的虚拟时间:推进即解除武装,不执行动作
-        testDispatcher.scheduler.advanceTimeBy(1_000.milliseconds)
-        testDispatcher.scheduler.runCurrent()
-
-        assertNull(model.state.value.armedConfirm)
-        assertTrue(deleteCalls.isEmpty())
-        // 解除后再次点击 = 重新武装(而非执行),仍是第一击
-        model.downloadedTap("jamendo:1")
-        assertEquals(ArmedConfirm("jamendo:1"), model.state.value.armedConfirm)
         assertTrue(deleteCalls.isEmpty())
     }
 

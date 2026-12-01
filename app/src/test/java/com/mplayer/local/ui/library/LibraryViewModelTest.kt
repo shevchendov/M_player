@@ -52,11 +52,18 @@ class LibraryViewModelTest {
     private class FakeQueries(
         private val flow: Flow<List<TrackEntity>>,
     ) : DaoQueries {
+        /** deleteById 调用记录(onSongFileDeleted 断言用)。 */
+        val deletedIds = mutableListOf<Long>()
+
         override fun all(): Flow<List<TrackEntity>> = flow
         override fun byArtist(): Flow<List<TrackEntity>> = flow
         override fun byAlbum(): Flow<List<TrackEntity>> = flow
         override fun byFolder(): Flow<List<TrackEntity>> = flow
         override suspend fun search(q: String): List<TrackEntity> = flow.first()
+
+        override suspend fun deleteById(id: Long) {
+            deletedIds += id
+        }
     }
 
     private fun vm(tracks: MutableStateFlow<List<TrackEntity>>) = LibraryViewModel(
@@ -118,5 +125,21 @@ class LibraryViewModelTest {
         model.onPermissionResult(granted = true)
         advanceUntilIdle()
         assertTrue(model.state.value is LibraryUiState.Error)
+    }
+
+    @Test
+    fun on_song_file_deleted_removes_db_row_and_rescans() = runTest(dispatcher) {
+        val queries = FakeQueries(MutableStateFlow(emptyList<TrackEntity>()))
+        val model = LibraryViewModel(queries = queries, refresh = { refreshCount++ })
+        model.onPermissionResult(granted = true)
+        advanceUntilIdle()
+        val baselineRefresh = refreshCount // 首启已扫描一次;断言删除收尾的**增量**
+
+        model.onSongFileDeleted(trackId = 42L)
+        advanceUntilIdle()
+
+        // 收尾两步:直删 DB 行(DOWNLOADED 行对账器不碰,必须直删防幽灵行)+ 重扫对账
+        assertEquals(listOf(42L), queries.deletedIds)
+        assertEquals(baselineRefresh + 1, refreshCount)
     }
 }

@@ -98,6 +98,21 @@ class LibraryViewModel(
         viewModelScope.launch { runCatching { refresh() } }
     }
 
+    /**
+     * 长按删除完成回调(Round B;文件已由 UI 侧 [SongDeleter] 流程删除):这里收尾 ——
+     * ① 删 DB 行:LOCAL 行重扫对账也会清,但 **DOWNLOADED 行对账器永不碰**(设计 §5),
+     *   必须直删防幽灵行,故统一先删行再重扫;
+     * ② 重扫对账:MediaStore 已无该文件,顺带清其他脏行(既有刷新机制);
+     * Room flow 自动重发 → 列表即时刷新。全程 runCatching:DB 异常绝不崩 UI
+     * (最坏情形 = 幽灵行残留到下次重扫,与既有行为一致)。
+     */
+    fun onSongFileDeleted(trackId: Long) {
+        viewModelScope.launch {
+            runCatching { queries.deleteById(trackId) }
+            runCatching { refresh() }
+        }
+    }
+
     // ---- 库内子级导航(终审 I3) ----
 
     fun setTab(index: Int) {

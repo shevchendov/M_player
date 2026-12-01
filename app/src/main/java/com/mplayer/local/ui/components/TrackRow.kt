@@ -1,9 +1,23 @@
 package com.mplayer.local.ui.components
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandHorizontally
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkHorizontally
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.Text
@@ -29,33 +43,125 @@ fun progressFraction(positionMs: Long, durationMs: Long): Float {
     return (positionMs.toFloat() / durationMs).coerceIn(0f, 1f)
 }
 
-/** 曲目行:序号 标题 艺术家 时长(纯文字,设计 F1);trailing 供歌单详情等附加操作。 */
+/** 长按删除按钮宽度:64dp 热区(行高经 IntrinsicSize 对齐内容,≥48dp 移动端标准)。 */
+private val REVEAL_BUTTON_WIDTH = 64.dp
+
+/**
+ * 长按删除行容器(Round B 统一手势):包裹歌曲行内容,行处于展开态时**左侧滑出**
+ * 「删除」按钮(行内,不跳页),点按钮执行删除;未展开时零占位,行内容保持原布局。
+ *
+ * - [revealed] = 本行是否展开;同一列表同时只允许一行展开(调用方以 pane 级
+ *   `revealedKey` 键控,展开另一行前先收起上一行);
+ * - [onDelete] = 删除按钮点按回调(执行删除 + 收起由调用方负责);
+ * - 长按手势**不在本容器** —— 由调用方挂在行内容上(`combinedClickable`),且仅对有
+ *   可删产物的行提供(乐库歌曲行/在线已下载行;⬇ 行无物可删、目录行无文件语义);
+ * - [content] = 原行内容:在容器 Row 内占 `weight(1f)`,宽度被按钮挤压即「滑出」动画
+ *   (expandHorizontally/shrinkHorizontally)。
+ *
+ * 视觉:ink 边框 + paper 底 + ink 文字(线条美学,无 material 默认色)。
+ */
+@Composable
+fun RevealableRow(
+    revealed: Boolean,
+    onDelete: () -> Unit,
+    modifier: Modifier = Modifier,
+    content: @Composable RowScope.() -> Unit,
+) {
+    val c = MplayerTheme.colors
+    // IntrinsicSize.Min:按钮高度与行内容一致(内容行自带 10dp 上下 padding,热区 ≥48dp)
+    Row(
+        modifier
+            .fillMaxWidth()
+            .height(IntrinsicSize.Min),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        AnimatedVisibility(
+            visible = revealed,
+            enter = expandHorizontally() + fadeIn(),
+            exit = shrinkHorizontally() + fadeOut(),
+        ) {
+            Box(
+                Modifier
+                    .width(REVEAL_BUTTON_WIDTH)
+                    .fillMaxHeight()
+                    .background(c.paper)
+                    .border(width = 1.dp, color = c.ink)
+                    .clickable(onClick = onDelete),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(text = "删除", style = MplayerType.trackMeta, color = c.ink, maxLines = 1)
+            }
+        }
+        content()
+    }
+}
+
+/**
+ * 曲目行:序号 标题 艺术家 时长(纯文字,设计 F1);trailing 供歌单详情等附加操作。
+ *
+ * Round B 长按删除(可选,默认关闭 —— 歌单详情等「列表」场景不启用,歌单记录 ≠ 歌曲文件):
+ * - [onLongClick] 非 null → 行改挂 `combinedClickable`(点按 = [onClick],长按 = 展开);
+ *   行被 [RevealableRow] 包裹,[revealed] 时左侧滑出「删除」按钮;
+ * - 展开行的收起语义由调用方实现(推荐最小集,见 LibrarySongList/OnlinePane KDoc):
+ *   行体点按仅收起不触发播放、长按别行切换、滚动收起、点删除执行并收起;
+ * - [onLongClick] null(默认)→ 原纯点按行,零行为变化。
+ */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun TrackRow(
     index: Int,
     track: TrackEntity,
     onClick: () -> Unit,
     trailing: (@Composable () -> Unit)? = null,
+    onLongClick: (() -> Unit)? = null,
+    revealed: Boolean = false,
+    onDelete: (() -> Unit)? = null,
 ) {
     val c = MplayerTheme.colors
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(
-            "%02d".format(index + 1),
-            style = MplayerType.trackMeta,
-            color = c.inkDim,
-            modifier = Modifier.width(28.dp),
-        )
-        Column(Modifier.weight(1f)) {
-            Text(track.title, style = MplayerType.trackTitle, color = c.ink, maxLines = 1)
-            Text(track.artist ?: "—", style = MplayerType.trackMeta, color = c.inkDim, maxLines = 1)
+    if (onLongClick == null) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .clickable(onClick = onClick)
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            TrackRowContent(index, track, trailing)
         }
-        Text(formatTime(track.durationMs), style = MplayerType.time, color = c.inkDim)
-        trailing?.invoke()
+    } else {
+        checkNotNull(onDelete) { "长按展开的行必须提供 onDelete(否则按钮无意义)" }
+        RevealableRow(revealed = revealed, onDelete = onDelete) {
+            Row(
+                Modifier
+                    .weight(1f)
+                    .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TrackRowContent(index, track, trailing)
+            }
+        }
     }
+}
+
+/** 行内容主体(序号 + 标题/艺术家 + 时长 + trailing),供普通/长按两形态复用;RowScope 内调用。 */
+@Composable
+private fun RowScope.TrackRowContent(
+    index: Int,
+    track: TrackEntity,
+    trailing: (@Composable () -> Unit)?,
+) {
+    val c = MplayerTheme.colors
+    Text(
+        "%02d".format(index + 1),
+        style = MplayerType.trackMeta,
+        color = c.inkDim,
+        modifier = Modifier.width(28.dp),
+    )
+    Column(Modifier.weight(1f)) {
+        Text(track.title, style = MplayerType.trackTitle, color = c.ink, maxLines = 1)
+        Text(track.artist ?: "—", style = MplayerType.trackMeta, color = c.inkDim, maxLines = 1)
+    }
+    Text(formatTime(track.durationMs), style = MplayerType.time, color = c.inkDim)
+    trailing?.invoke()
 }

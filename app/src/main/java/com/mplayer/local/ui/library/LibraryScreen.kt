@@ -1,14 +1,19 @@
 package com.mplayer.local.ui.library
 
 import android.Manifest
+import android.app.Activity
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -20,6 +25,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
@@ -28,6 +34,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -42,6 +49,8 @@ import com.mplayer.local.ServiceLocator
 import com.mplayer.local.data.db.GroupBy
 import com.mplayer.local.data.db.TrackEntity
 import com.mplayer.local.data.scanner.LibraryRepository
+import com.mplayer.local.data.scanner.SongDeleter
+import com.mplayer.local.data.scanner.SongDeleteOutcome
 import com.mplayer.local.data.source.SourceTrack
 import com.mplayer.local.ui.components.BottomListPadding
 import com.mplayer.local.ui.components.TapText
@@ -53,6 +62,9 @@ import com.mplayer.local.ui.playlist.PlaylistsViewModel
 import com.mplayer.local.ui.theme.HorizontalRule
 import com.mplayer.local.ui.theme.MplayerTheme
 import com.mplayer.local.ui.theme.MplayerType
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private fun audioPermissions(): Array<String> =
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -220,6 +232,7 @@ fun LibraryScreen(
                     },
                     state = state,
                     onPlayTrack = onPlayTrack,
+                    onSongFileDeleted = model::onSongFileDeleted,
                 )
             } else {
             // Tab 行(下划线式选中态,设计 §6);横向可滚动防窄屏/大字体溢出(终审 M9)
@@ -282,6 +295,7 @@ fun LibraryScreen(
                                             },
                                             onBack = { model.closeGroup() },
                                             onPlayTrack = onPlayTrack,
+                                            onSongFileDeleted = model::onSongFileDeleted,
                                         )
                                     } else {
                                         // 一级页:分组列表
@@ -316,15 +330,12 @@ fun LibraryScreen(
                                     if (tracks.isEmpty()) {
                                         PaneMessage("暂无曲目")
                                     } else {
-                                        LazyColumn(
-                                            Modifier.fillMaxSize(),
-                                            // 底部留白:迷你播放条悬浮时不遮挡最后曲目(I8)
-                                            contentPadding = PaddingValues(bottom = BottomListPadding),
-                                        ) {
-                                            itemsIndexed(tracks) { i, track ->
-                                                TrackRow(i, track, onClick = { onPlayTrack(tracks, i) })
-                                            }
-                                        }
+                                        // 底部留白:迷你播放条悬浮时不遮挡最后曲目(I8),移入 LibrarySongList
+                                        LibrarySongList(
+                                            tracks = tracks,
+                                            onPlayTrack = onPlayTrack,
+                                            onSongFileDeleted = model::onSongFileDeleted,
+                                        )
                                     }
                                 }
                             }
@@ -338,13 +349,133 @@ fun LibraryScreen(
     // 底部留白由各列表 contentPadding 提供(I8),迷你条在 MainActivity 根布局悬浮
 }
 
-/** 分组二级页:`← 组名` + 组内曲目(复用 TrackRow)。 */
+/**
+ * 曲库歌曲列表(乐库平铺/歌手/专辑/文件夹二级页/搜索五处共用,Round B 长按删除统一入口)。
+ *
+ * 长按删除交互契约(用户拍板设计;在线已下载行同款手势,见 OnlinePane):
+ * - **长按歌曲行** → 该行左侧滑出「删除」按钮(行内,不跳页),点按钮执行删除;
+ * - **展开态 = pane 级 [revealedKey]**:同一时间只允许一行展开,长按别行自动切换;
+ * - **收起语义(本实现取的最小一致集,KDoc 存档)**:
+ *   ① 展开行的行体点按 —— 仅收起,**不触发播放**(防误触);
+ *   ② 滚动列表(`isScrollInProgress`)—— 自动收起;
+ *   ③ 点列表背景空白处(行外任意位置)—— 收起;
+ *   ④ 点「删除」—— 执行删除并收起;
+ *   ⑤ 切 Tab / 进出搜索页 —— 组合重建,展开态归零。
+ *   背景点按经 Box `clickable(indication = null)` 实现:子行先消费各自点按,
+ *   只有未被子行消费的空白点按才会落进来收起,互不干扰。
+ * - 删除分派(SongDeleter,全部外部调用 try/catch 隔离,失败只 toast 不崩):
+ *   Android 11+ `createDeleteRequest` 系统确认窗(RESULT_OK 后系统已删 → 清 DB 行 + 重扫
+ *   + toast「已删除」;RESULT_CANCELED no-op);Android 10 先直删、被分区存储拒绝 →
+ *   异常自带确认窗;Android 9 及以下已授 WRITE_EXTERNAL_STORAGE 直删。
+ *
+ * @param onSongFileDeleted 文件删除成功后的 DB 收尾回调(见 [LibraryViewModel.onSongFileDeleted])。
+ */
+@Composable
+private fun LibrarySongList(
+    tracks: List<TrackEntity>,
+    onPlayTrack: (List<TrackEntity>, Int) -> Unit,
+    onSongFileDeleted: (Long) -> Unit,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val listState = rememberLazyListState()
+    var revealedKey by remember { mutableStateOf<String?>(null) }
+    // 系统确认窗在途的删除目标(uri → DB 行 id):回调里恢复「删的是哪首」
+    var pendingConfirm by remember { mutableStateOf<Pair<Uri, Long>?>(null) }
+
+    fun toast(message: String) {
+        Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+    }
+
+    // 系统确认窗结果(Android 11+ / Android 10 恢复窗共用这一个 launcher):
+    // RESULT_OK = 系统已删 → 清 DB 行 + 重扫 + toast;RESULT_CANCELED = 用户反悔,no-op
+    val confirmLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult(),
+    ) { result ->
+        val confirmed = pendingConfirm
+        pendingConfirm = null
+        if (confirmed != null && result.resultCode == Activity.RESULT_OK) {
+            revealedKey = null
+            toast("已删除")
+            onSongFileDeleted(confirmed.second)
+        }
+    }
+
+    fun deleteTrack(track: TrackEntity) {
+        // sourceUri 由扫描器按 MediaStore 行构造(content://media/...),解析失败 = 脏行,走失败分支
+        val uri = runCatching { Uri.parse(track.sourceUri) }.getOrNull() ?: return toast("删除失败")
+        val deleter = SongDeleter(context.contentResolver)
+        scope.launch {
+            // MediaStore binder 调用切 IO;状态写回与 toast 已回到 Main
+            val outcome = withContext(Dispatchers.IO) {
+                when {
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.R -> deleter.deleteWithConfirm(uri)
+                    Build.VERSION.SDK_INT == Build.VERSION_CODES.Q -> deleter.deleteOnQ(uri)
+                    else -> deleter.deleteDirect(uri)
+                }
+            }
+            when (outcome) {
+                is SongDeleteOutcome.Confirm -> {
+                    pendingConfirm = uri to track.id
+                    confirmLauncher.launch(IntentSenderRequest.Builder(outcome.sender).build())
+                }
+
+                SongDeleteOutcome.Deleted -> {
+                    revealedKey = null
+                    toast("已删除")
+                    onSongFileDeleted(track.id)
+                }
+
+                SongDeleteOutcome.Failed -> toast("删除失败")
+            }
+        }
+    }
+
+    // 滚动收起:进入滚动状态即收起展开行(状态在 pane 级,滚动不丢、只收)
+    LaunchedEffect(listState.isScrollInProgress) {
+        if (listState.isScrollInProgress) revealedKey = null
+    }
+
+    Box(
+        Modifier
+            .fillMaxSize()
+            // 背景点按收起(无 ripple;行内点按被子行先行消费,只有空白点按落到这里)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+            ) { revealedKey = null },
+    ) {
+        LazyColumn(
+            state = listState,
+            contentPadding = PaddingValues(bottom = BottomListPadding),
+        ) {
+            // 稳定 key = DB 行 id:重扫后行位移不破复合态;reveal 以同串键控,身份稳定
+            itemsIndexed(tracks, key = { _, item -> "t${item.id}" }) { i, track ->
+                val rowKey = "t${track.id}"
+                TrackRow(
+                    index = i,
+                    track = track,
+                    onClick = {
+                        if (revealedKey == rowKey) revealedKey = null else onPlayTrack(tracks, i)
+                    },
+                    onLongClick = { revealedKey = rowKey },
+                    revealed = revealedKey == rowKey,
+                    onDelete = { deleteTrack(track) },
+                )
+                HorizontalRule()
+            }
+        }
+    }
+}
+
+/** 分组二级页:`← 组名` + 组内曲目(复用 TrackRow,长按删除同乐库)。 */
 @Composable
 private fun GroupTrackListPane(
     groupName: String,
     tracks: List<TrackEntity>,
     onBack: () -> Unit,
     onPlayTrack: (List<TrackEntity>, Int) -> Unit,
+    onSongFileDeleted: (Long) -> Unit,
 ) {
     val c = MplayerTheme.colors
     if (tracks.isEmpty()) {
@@ -365,24 +496,18 @@ private fun GroupTrackListPane(
             Text(text = groupName, style = MplayerType.screenTitle, color = c.ink)
         }
         HorizontalRule()
-        LazyColumn(
-            Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(bottom = BottomListPadding),
-        ) {
-            itemsIndexed(tracks) { i, track ->
-                TrackRow(i, track, onClick = { onPlayTrack(tracks, i) })
-            }
-        }
+        LibrarySongList(tracks, onPlayTrack, onSongFileDeleted)
     }
 }
 
-/** 搜索页(等宽输入 + 实时结果;spec F1 全局搜索)。 */
+/** 搜索页(等宽输入 + 实时结果;spec F1 全局搜索;歌曲行长按删除同乐库)。 */
 @Composable
 private fun SearchPane(
     onQueryChange: (String) -> Unit,
     onClose: () -> Unit,
     state: LibraryUiState,
     onPlayTrack: (List<TrackEntity>, Int) -> Unit,
+    onSongFileDeleted: (Long) -> Unit,
 ) {
     val c = MplayerTheme.colors
     var query by remember { mutableStateOf("") }
@@ -425,14 +550,7 @@ private fun SearchPane(
         if (tracks.isEmpty()) {
             PaneMessage("无匹配结果")
         } else {
-            LazyColumn(
-                Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(bottom = BottomListPadding),
-            ) {
-                itemsIndexed(tracks) { i, track ->
-                    TrackRow(i, track, onClick = { onPlayTrack(tracks, i) })
-                }
-            }
+            LibrarySongList(tracks, onPlayTrack, onSongFileDeleted)
         }
     }
 }

@@ -23,6 +23,10 @@ interface DaoQueries {
     fun byFolder(): Flow<List<TrackEntity>>
 
     suspend fun search(q: String): List<TrackEntity>
+
+    /** 单行删除(Round B 长按删除):文件删除成功后清 DB 行 —— LOCAL 行对账器也会清,但
+     *  DOWNLOADED 行对账器**永不碰**(设计 §5),必须直删,否则列表留幽灵行。 */
+    suspend fun deleteById(id: Long)
 }
 
 @Dao
@@ -59,6 +63,9 @@ interface TrackDao : DaoQueries {
 
     @Query("DELETE FROM tracks WHERE id IN (:ids)")
     suspend fun reconcileDelete(ids: List<Long>)
+
+    @Query("DELETE FROM tracks WHERE id = :id")
+    override suspend fun deleteById(id: Long)
 }
 
 @Dao
