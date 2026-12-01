@@ -6,7 +6,12 @@ import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.ResolvingDataSource
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import com.mplayer.local.ServiceLocator
@@ -21,7 +26,9 @@ import kotlinx.coroutines.withContext
  * 播放前台服务(设计 F2):媒体通知、蓝牙 AVRCP、音频焦点、
  * 拔耳机暂停均由 Media3/MediaSession 机制提供;
  * 启动时从 DB 快照恢复队列,恢复为**暂停态**(设计 F2 断点恢复)。
+ * M3 Task 5:媒体源工厂挂 [ResolvingDataSource],在线伪 uri 播放期换真直链。
  */
+@androidx.annotation.OptIn(UnstableApi::class)
 class PlaybackService : MediaSessionService() {
 
     private var mediaSession: MediaSession? = null
@@ -42,6 +49,23 @@ class PlaybackService : MediaSessionService() {
                 /* handleAudioFocus = */ true,
             )
             .setHandleAudioBecomingNoisy(true)
+            // 懒解析管线(M3 Task 5):在线曲 uri=mplayer-src 伪协议,
+            // 播放期 ResolvingDataSource 在 loader 线程换真直链;本地曲原样透传。
+            // Factory 链式写法保证每次 createDataSource 产出全新实例(DataSource 一次性使用);
+            // http 委托 DefaultHttpDataSource:允许跨协议重定向(直链常见 https→http 302),UA 与 HttpUrlTransport 一致
+            .setMediaSourceFactory(
+                DefaultMediaSourceFactory(
+                    ResolvingDataSource.Factory(
+                        DefaultDataSource.Factory(
+                            this,
+                            DefaultHttpDataSource.Factory()
+                                .setUserAgent("M_PLAYER/0.1")
+                                .setAllowCrossProtocolRedirects(true),
+                        ),
+                        ServiceLocator.onlineUriResolver(this),
+                    ),
+                ),
+            )
             .build()
         mediaSession = MediaSession.Builder(this, player).build()
         queuePersistence = QueuePersistence(
@@ -67,7 +91,7 @@ class PlaybackService : MediaSessionService() {
         } ?: return
 
         val items = restored.trackUris.mapIndexed { i, uri ->
-            MediaItem.Builder()
+            val builder = MediaItem.Builder()
                 .setUri(uri)
                 .setMediaMetadata(
                     MediaMetadata.Builder()
@@ -75,7 +99,9 @@ class PlaybackService : MediaSessionService() {
                         .setArtist(restored.artists.getOrNull(i))
                         .build(),
                 )
-                .build()
+            // 在线条目回挂 src: mediaId(队列快照再捕获用);本地曲不设(Media3 自动生成)
+            restored.mediaIds.getOrNull(i)?.let { builder.setMediaId(it) }
+            builder.build()
         }
         withContext(Dispatchers.Main) {
             // 回 Main 后再查一次:探测期间用户可能已点歌(I6)

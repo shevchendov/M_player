@@ -6,9 +6,12 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Metadata
 import androidx.media3.common.Player
+import androidx.media3.common.PlaybackException
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.mplayer.local.data.db.TrackEntity
+import com.mplayer.local.data.source.OnlineTrackId
+import com.mplayer.local.data.source.SourceTrack
 import com.mplayer.local.lyrics.EmbeddedLyricsReader
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -27,6 +30,8 @@ data class PlaybackUiState(
     val queueSize: Int = 0,
     /** 当前曲目 sourceUri(歌词 .lrc 查找经 DB 反查 dataPath 用;快照恢复路径兼容)。 */
     val currentUri: String? = null,
+    /** 播放失败提示(M3 Task 5;null=无错误;错误条 UI 由 Task 8 消费)。 */
+    val playbackError: String? = null,
 )
 
 /** 队列编辑行 UI 模型(队列页用);uri 供 LazyColumn 稳定 key(终审 M1)。 */
@@ -104,11 +109,28 @@ class PlaybackController(context: Context) : QueueOps {
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
             _embeddedLyrics.value = null
+            clearPlaybackError()
+        }
+
+        /** 播放恢复就绪(含 retryCurrent 成功路径)→ 清空错误态(M3 Task 5)。 */
+        override fun onPlaybackStateChanged(playbackState: Int) {
+            if (playbackState == Player.STATE_READY) clearPlaybackError()
+        }
+
+        /** 解析/加载失败(在线直链失效等)→ 置错误态;不自动跳曲,由用户决定重试(Task 8 错误条)。 */
+        override fun onPlayerError(error: PlaybackException) {
+            _state.value = _state.value.copy(playbackError = "播放失败")
         }
 
         @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
         override fun onMetadata(metadata: Metadata) {
             _embeddedLyrics.value = EmbeddedLyricsReader.extract(metadata)
+        }
+    }
+
+    private fun clearPlaybackError() {
+        if (_state.value.playbackError != null) {
+            _state.value = _state.value.copy(playbackError = null)
         }
     }
 
@@ -164,6 +186,40 @@ class PlaybackController(context: Context) : QueueOps {
                 .build()
         }
         c.setMediaItems(items, startIndex.coerceIn(0, items.lastIndex), 0)
+        c.prepare()
+        c.play()
+    }
+
+    /**
+     * 在线音源入队播放(M3 Task 5):空列表 no-op;startIndex 越界钳制。
+     * **零网络、UI 线程安全**:uri 挂伪协议、mediaId 挂 src: 标识,元数据直接来自搜索结果;
+     * 真直链在播放期由 [OnlineUriResolver] 在 loader 线程解析。
+     */
+    fun playSourceTracks(tracks: List<SourceTrack>, startIndex: Int) {
+        val c = controller ?: return
+        if (tracks.isEmpty()) return
+        val items = tracks.map { t ->
+            MediaItem.Builder()
+                .setUri(OnlineTrackId.pseudoUri(t.sourceId, t.trackId))
+                .setMediaId(OnlineTrackId.mediaId(t.sourceId, t.trackId))
+                .setMediaMetadata(
+                    MediaMetadata.Builder()
+                        .setTitle(t.title)
+                        .setArtist(t.artist)
+                        .setAlbumTitle(t.album)
+                        .build(),
+                )
+                .build()
+        }
+        c.setMediaItems(items, startIndex.coerceIn(0, items.lastIndex), 0)
+        c.prepare()
+        c.play()
+    }
+
+    /** 错误条「重试」(Task 8 接线):回到当前曲从头播;成功 → STATE_READY 自动清错误态。 */
+    fun retryCurrent() {
+        val c = controller ?: return
+        c.seekTo(c.currentMediaItemIndex, 0)
         c.prepare()
         c.play()
     }
@@ -242,7 +298,8 @@ class PlaybackController(context: Context) : QueueOps {
 
     private fun syncState(player: Player) {
         val item = player.currentMediaItem
-        _state.value = PlaybackUiState(
+        // copy 而非重建:onEvents 在 onPlayerError 之后派发,重建会抹掉错误态(保 playbackError)
+        _state.value = _state.value.copy(
             isPlaying = player.isPlaying,
             currentIndex = player.currentMediaItemIndex,
             positionMs = player.currentPosition.coerceAtLeast(0),

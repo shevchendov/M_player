@@ -19,20 +19,21 @@ class LyricsResolver(
 
     suspend fun resolve(dataPath: String?, embedded: String?, titleHint: String? = null): Lyrics? {
         embedded?.takeIf { it.isNotBlank() }?.let { text ->
-            return toLyrics(text)
+            return lyricsFromText(text)
         }
 
         if (dataPath == null) return null
         val raw = lrcBytes(dataPath, titleHint) ?: return null
-        return toLyrics(LrcParser.decode(raw))
+        return lyricsFromText(LrcParser.decode(raw))
     }
+}
 
-    private fun toLyrics(text: String): Lyrics {
-        val parsed = LrcParser.parse(text)
-        return when {
-            parsed.isEmpty() -> Lyrics.Plain(text.trim())
-            parsed.size == 1 && parsed[0].timeMs == 0L -> Lyrics.Plain(parsed[0].text)
-            else -> Lyrics.Synced(parsed)
-        }
+/** lrc 文本 → Lyrics 共享映射(Task 5 提取,LyricsResolver 与 OnlineLyrics 复用):空 → Plain、单行 timeMs=0 → Plain、否则 Synced。 */
+internal fun lyricsFromText(text: String): Lyrics {
+    val parsed = LrcParser.parse(text)
+    return when {
+        parsed.isEmpty() -> Lyrics.Plain(text.trim())
+        parsed.size == 1 && parsed[0].timeMs == 0L -> Lyrics.Plain(parsed[0].text)
+        else -> Lyrics.Synced(parsed)
     }
 }

@@ -22,6 +22,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mplayer.local.lyrics.Lyrics
 import com.mplayer.local.lyrics.LyricsResolver
+import com.mplayer.local.data.source.OnlineTrackId
 import com.mplayer.local.playback.PlaybackController
 import com.mplayer.local.playback.PlaybackUiState
 import com.mplayer.local.ui.components.TapText
@@ -44,19 +45,27 @@ fun NowPlayingScreen(
     lookupDataPath: suspend (uri: String) -> Pair<String, String?>?,
     onBack: () -> Unit,
     onOpenQueue: () -> Unit = {},
+    // 在线歌词链(M3 Task 5,最后一级);null 或未接线 → 在线曲显示 暂无歌词
+    onlineLyrics: (suspend (uri: String) -> Lyrics?)? = null,
 ) {
     val c = MplayerTheme.colors
     val embedded by controller.embeddedLyrics.collectAsStateWithLifecycle()
 
     // 歌词解析:曲目(URI)或内嵌歌词变化时重算;UI 线程只做状态写,文件 I/O 在 lambda 内切 IO
+    // 在线曲(mplayer-src: 伪 uri)两路互斥:走 onlineLyrics 链,不做本地 .lrc 查找(不叠加)
     var lyrics by remember { mutableStateOf<Lyrics?>(null) }
     LaunchedEffect(state.currentUri, embedded) {
-        val found = state.currentUri?.let { lookupDataPath(it) }
-        lyrics = resolver.resolve(
-            dataPath = found?.first,
-            embedded = embedded,
-            titleHint = found?.second,
-        )
+        val uri = state.currentUri
+        lyrics = if (uri != null && uri.startsWith(OnlineTrackId.URI_SCHEME + ":")) {
+            onlineLyrics?.invoke(uri)
+        } else {
+            val found = uri?.let { lookupDataPath(it) }
+            resolver.resolve(
+                dataPath = found?.first,
+                embedded = embedded,
+                titleHint = found?.second,
+            )
+        }
     }
 
     // 播放中轮询刷新进度;暂停/无播放时不轮询

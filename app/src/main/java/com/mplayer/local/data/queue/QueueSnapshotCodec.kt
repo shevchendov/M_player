@@ -14,6 +14,9 @@ data class QueueSnapshot(
     // 与 trackUris 等长;默认空列表保持旧 payload 双向兼容(终端评审 I2)
     val titles: List<String?> = emptyList(),
     val artists: List<String?> = emptyList(),
+    // 与 trackUris 等长;在线曲 = "src:<sourceId>:<trackId>",本地曲 = null(M3 Task 5);
+    // 空列表 = v1 旧 payload,恢复时按全本地处理
+    val mediaIds: List<String?> = emptyList(),
 )
 
 object QueueSnapshotCodec {

@@ -6,6 +6,7 @@ import com.mplayer.local.data.db.QueueSnapshotDao
 import com.mplayer.local.data.db.QueueSnapshotEntity
 import com.mplayer.local.data.queue.QueueSnapshot
 import com.mplayer.local.data.queue.QueueSnapshotCodec
+import com.mplayer.local.data.source.OnlineTrackId
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -64,11 +65,14 @@ class QueuePersistence(
         val uris = ArrayList<String>(count)
         val titles = ArrayList<String?>(count)
         val artists = ArrayList<String?>(count)
+        val mediaIds = ArrayList<String?>(count)
         for (i in 0 until count) {
             val item = player.getMediaItemAt(i)
             uris += item.localConfiguration?.uri?.toString() ?: continue
             titles += item.mediaMetadata.title?.toString()
             artists += item.mediaMetadata.artist?.toString()
+            // 仅存在线曲的 src: mediaId;本地曲 Media3 自动生成 UUID,不存(M3 Task 5)
+            mediaIds += item.mediaId.takeIf { it.startsWith(OnlineTrackId.MEDIA_PREFIX) }
         }
         return QueueSnapshot(
             trackUris = uris,
@@ -78,6 +82,7 @@ class QueuePersistence(
             shuffleOn = player.shuffleModeEnabled,
             titles = titles,
             artists = artists,
+            mediaIds = mediaIds,
         )
     }
 

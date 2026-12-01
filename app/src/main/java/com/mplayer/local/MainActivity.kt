@@ -18,6 +18,7 @@ import androidx.compose.ui.Modifier
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.mplayer.local.lyrics.LyricsResolver
+import com.mplayer.local.lyrics.OnlineLyrics
 import com.mplayer.local.playback.PlaybackController
 import com.mplayer.local.ui.components.MiniPlayerBar
 import com.mplayer.local.ui.library.LibraryScreen
@@ -91,6 +92,14 @@ class MainActivity : ComponentActivity() {
                         ?.let { track -> track.dataPath?.let { dp -> dp to track.title } }
                 }
 
+                // 在线歌词链最后一级(M3 Task 5):仅对 mplayer-src: 伪 uri 生效
+                val onlineLyricsResolver = remember {
+                    OnlineLyrics { sourceId, trackId ->
+                        ServiceLocator.sourceManager(applicationContext)
+                            .fetchLyricsFor(sourceId, trackId)
+                    }
+                }
+
                 // background 在 safeDrawingPadding 之前:系统栏区域铺纸色,内容整体避让状态栏/手势区/刘海
                 Box(Modifier.fillMaxSize().background(MplayerTheme.colors.paper).safeDrawingPadding()) {
                     when (route) {
@@ -107,6 +116,7 @@ class MainActivity : ComponentActivity() {
                             lookupDataPath = lookupTrackInfo,
                             onBack = { navigator.back() },
                             onOpenQueue = { navigator.open(Route.QueueEditor) },
+                            onlineLyrics = { uri -> onlineLyricsResolver.resolve(uri) },
                         )
 
                         Route.QueueEditor -> QueueScreen(
