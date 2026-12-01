@@ -5,6 +5,7 @@ import android.util.Base64
 import com.mplayer.local.data.db.ALL_MIGRATIONS
 import com.mplayer.local.data.db.AppDatabase
 import androidx.room.Room
+import com.mplayer.local.data.download.DownloadRegistry
 import com.mplayer.local.data.download.TrackDownloader
 import com.mplayer.local.data.source.HttpUrlTransport
 import com.mplayer.local.data.source.SourceConfigStore
@@ -32,6 +33,9 @@ object ServiceLocator {
 
     @Volatile
     private var trackDownloader: TrackDownloader? = null
+
+    @Volatile
+    private var downloadRegistry: DownloadRegistry? = null
 
     fun database(context: Context): AppDatabase =
         database ?: synchronized(this) {
@@ -102,8 +106,16 @@ object ServiceLocator {
                     context = appContext,
                     manager = sourceManager(appContext),
                     authHeaderFor = { sourceId -> webDavAuthHeader(appContext, sourceId) },
+                    registry = downloadRegistry(appContext),
                 ).also { trackDownloader = it }
             }
+        }
+
+    /** 已下载登记表单例(行尾三态 + 防重复下载;下载器写、VM 经注入读,共享同一份)。 */
+    fun downloadRegistry(context: Context): DownloadRegistry =
+        downloadRegistry ?: synchronized(this) {
+            downloadRegistry
+                ?: DownloadRegistry(context.applicationContext).also { downloadRegistry = it }
         }
 
     /** WebDAV 源的 Basic 鉴权头(与 WebDavSource 同规则:账密均空 = 未配置 → null);其余源不带头。 */

@@ -27,7 +27,9 @@ import kotlinx.coroutines.withContext
  * - [errorMessage] 中文错误(搜索/浏览失败),UI 一行文本展示;
  * - [downloadProgress] 在途下载进度表:key = 进度键(搜索模式 `sourceId:trackId`,
  *   浏览模式 entry.path),值 0..100 = 展示百分比,-1 = 一次性失败信号
- *   (由 [OnlineViewModel.refreshProgress] 消费:移除键 + toast,从不入库展示)。
+ *   (由 [OnlineViewModel.refreshProgress] 消费:移除键 + toast,从不入库展示);
+ * - [downloadedKeys] 已下载登记键集(持久登记表,init 装载 + 100 合并同步):
+ *   行尾三态「✓ 已下载」与防重复下载守卫用。
  */
 data class OnlineUiState(
     val sourceIds: List<String> = emptyList(),
@@ -42,6 +44,7 @@ data class OnlineUiState(
     val errorMessage: String? = null,
     val toast: String? = null,
     val downloadProgress: Map<String, Int> = emptyMap(),
+    val downloadedKeys: Set<String> = emptySet(),
 )
 
 /**
@@ -55,7 +58,8 @@ data class OnlineUiState(
  *   (单曲入队替换:M3 v1 简化,不做整目录批量入队 —— YAGNI,需要时再扩展);
  * - 下载:[downloadAt] 经 Dispatchers.IO 调注入的 download(TrackDownloader 为阻塞 IO),
  *   结果以 [OnlineUiState.toast] 单次提示;STARTED 时以进度键登记 [OnlineUiState.downloadProgress] → 0,
- *   [refreshProgress] 每秒轮询系统下载器刷新百分比,终态消费为「下载完成/下载失败」toast。
+ *   [refreshProgress] 每秒轮询系统下载器刷新百分比,终态消费为「下载完成/下载失败」toast;
+ *   行尾三态(⬇ 未下载 → 百分比 下载中 → ✓ 已下载),已下载键经 [downloadAt] 守卫防重复下载。
  *
  * 依赖全部以 lambda/对象注入:UI 线程只读写状态,网络在 IO 协程。
  */
@@ -65,6 +69,10 @@ class OnlineViewModel(
     private val download: suspend (SourceTrack, String?) -> TrackDownloader.Result,
     /** 进度快照注入点:默认空表(历史调用方/测试零接入时零开销)。 */
     private val progress: () -> Map<String, Int> = { emptyMap() },
+    /** 已下载登记键注入点:默认空集(零接入时行尾恒 ⬇)。 */
+    private val downloadedKeys: () -> Set<String> = { emptySet() },
+    /** 对账补录注入点(进程死亡期完成的下载):默认空操作。 */
+    private val reconcileDownloads: suspend () -> Unit = {},
 ) : ViewModel() {
 
     private val _state = MutableStateFlow(initialState(manager))
@@ -78,6 +86,24 @@ class OnlineViewModel(
 
     private var fetchJob: Job? = null
     private var browseJob: Job? = null
+
+    init {
+        // 已下载登记装载:先对账补录(进程死亡期间完成的下载按标题尽力匹配),再读登记表;
+        // 登记表是纯增强 —— 任何异常静默吞掉,行尾退回「未下载」态,绝不影响在线页可用性
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    reconcileDownloads()
+                    val keys = downloadedKeys()
+                    _state.update { it.copy(downloadedKeys = keys) }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // 静默:登记读不到就不显示 ✓,功能(下载/播放)不受影响
+            }
+        }
+    }
 
     /** 选中源是否允许下载(UI ⬇ 显隐用;状态类字段保持精简,派生值走只读属性)。 */
     val selectedCanDownload: Boolean
@@ -206,7 +232,7 @@ class OnlineViewModel(
      *
      * 进度键:搜索模式 = [downloadKeyOf](sourceId:trackId);浏览模式 = entry.path ——
      * 浏览模式仅 WebDAV,同一源内 path 唯一对应一个文件,直接作键即可对账与去重。
-     * 去重守卫:键已在进度表(在途下载)→ no-op,不重复入队。
+     * 守卫:键已下载(✓)或在途(百分比在表)→ no-op,不重复入队浪费空间(✓ 本就不可点,双保险)。
      */
     fun downloadAt(index: Int) {
         val s = _state.value
@@ -217,7 +243,7 @@ class OnlineViewModel(
             else -> s.results.getOrNull(index)
         } ?: return
         val key = if (s.browsePath != null) entry?.path ?: return else downloadKeyOf(track)
-        if (s.downloadProgress.containsKey(key)) return // 去重:在途下载不重复入队
+        if (key in s.downloadedKeys || s.downloadProgress.containsKey(key)) return
         viewModelScope.launch(Dispatchers.IO) {
             val result = try {
                 download(track, key)
@@ -253,7 +279,8 @@ class OnlineViewModel(
      * 无需重入守卫;**不要从多处调用**本方法。
      *
      * 合并规则(-1/100 为一次性信号,消费即移除键,从不入库展示):
-     * - 快照值 -1 → 移除键 + toast「下载失败」;100 → 移除键 + toast「下载完成」;
+     * - 快照值 -1 → 移除键 + toast「下载失败」;100 → 移除键 + toast「下载完成」,
+     *   并把该键并入 [OnlineUiState.downloadedKeys](登记表已由下载器在回报 100 前记录);
      * - 其余值(0..99)→ 刷新该键;快照缺失的键(宽限期内系统查询尚不可见)保留现值防闪烁;
      * - 快照与现表全空 → 直接返回,不触发状态写入。
      *
@@ -266,12 +293,16 @@ class OnlineViewModel(
         _state.update { s ->
             var failed = false
             var done = false
+            val completed = mutableSetOf<String>() // 本拍走到 100 的键,同步并入已下载登记
             val merged = LinkedHashMap<String, Int>(s.downloadProgress.size)
             for ((key, old) in s.downloadProgress) {
                 when (val fresh = snap[key]) {
                     PROGRESS_FAILED -> failed = true // -1:一次性失败信号,移除 + toast
 
-                    PROGRESS_DONE -> done = true // 100:一次性完成信号,移除 + toast
+                    PROGRESS_DONE -> {
+                        done = true // 100:一次性完成信号,移除 + toast + ✓
+                        completed += key
+                    }
 
                     null -> merged[key] = old // 快照缺失:保留现值(宽限期/时序窗口)
 
@@ -284,7 +315,11 @@ class OnlineViewModel(
                 done -> TOAST_DONE
                 else -> s.toast
             }
-            s.copy(downloadProgress = merged, toast = toast)
+            s.copy(
+                downloadProgress = merged,
+                toast = toast,
+                downloadedKeys = s.downloadedKeys + completed,
+            )
         }
     }
 

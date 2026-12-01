@@ -31,6 +31,8 @@ import org.robolectric.shadows.ShadowMediaScannerConnection
  * - 完成广播 → 查本地路径并触发 MediaScanner 扫描(ShadowDownloadManager + ShadowMediaScannerConnection);
  * - 下载进度快照:注入假状态查询/假时钟,覆盖 RUNNING 百分比、总量未知、终态一次性上报、
  *   单任务查询异常隔离、入队宽限期、无键不跟踪、空闲零查询;
+ * - 已下载登记:入队写 pending、完成广播/快照终态两路冗余登记 key→path、
+ *   reconcilePending 按标题唯一匹配对账补录(歧义保守跳过);
  * - [DownloadFileName.from] 的解码/回退/非法字符/补扩展名规则。
  */
 @RunWith(RobolectricTestRunner::class)
@@ -59,6 +61,16 @@ class TrackDownloaderTest {
     private val source = FakeSource("webdav", "WebDAV")
     private val manager = SourceManager(listOf(source))
     private val context = ApplicationProvider.getApplicationContext<Context>()
+    private val registry = DownloadRegistry(context)
+
+    @Before
+    fun clearRegistryPrefs() {
+        // 登记表落 SharedPreferences,清空避免测试间串扰
+        context.getSharedPreferences("download_registry", Context.MODE_PRIVATE)
+            .edit()
+            .clear()
+            .apply()
+    }
 
     /** 可脚本化的状态查询假体:按 downloadId 回放 [DownloadStatus](未配置 = 游标空),记录查询次数。 */
     private class FakeStatusQuery {
@@ -88,7 +100,7 @@ class TrackDownloaderTest {
     private val webDavAuth: (String) -> String? = { if (it == "webdav") FAKE_BASIC else null }
 
     private fun downloader(auth: (String) -> String? = webDavAuth): TrackDownloader =
-        TrackDownloader(context, manager, auth)
+        TrackDownloader(context, manager, auth, registry)
 
     private fun systemDownloadManager(): DownloadManager =
         context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
@@ -172,7 +184,7 @@ class TrackDownloaderTest {
         jamendo.downloadUrl = "https://dl.example.com/42.mp3"
         val jamendoManager = SourceManager(listOf(jamendo))
 
-        val result = TrackDownloader(context, jamendoManager, webDavAuth)
+        val result = TrackDownloader(context, jamendoManager, webDavAuth, registry)
             .download(track("jamendo"))
 
         assertEquals(TrackDownloader.Result.STARTED, result)
@@ -245,6 +257,7 @@ class TrackDownloaderTest {
             context = context,
             manager = manager,
             authHeaderFor = webDavAuth,
+            registry = registry,
             queryStatusOrNull = { query(it) },
             nowMs = now,
         )
@@ -325,6 +338,7 @@ class TrackDownloaderTest {
             context = context,
             manager = manager,
             authHeaderFor = webDavAuth,
+            registry = registry,
             queryStatusOrNull = { id ->
                 if (id == 0L) throw IllegalStateException("ROM 查询炸了")
                 DownloadStatus(DownloadManager.STATUS_RUNNING, 500L, 1_000L)
@@ -344,6 +358,7 @@ class TrackDownloaderTest {
             context = context,
             manager = manager,
             authHeaderFor = webDavAuth,
+            registry = registry,
             queryStatusOrNull = { query(it) },
             nowMs = { now },
         )
@@ -363,6 +378,7 @@ class TrackDownloaderTest {
             context = context,
             manager = manager,
             authHeaderFor = webDavAuth,
+            registry = registry,
             queryStatusOrNull = { query(it) },
             nowMs = { now },
         )
@@ -396,6 +412,163 @@ class TrackDownloaderTest {
 
         assertTrue(downloader.progressSnapshot().isEmpty())
         assertTrue(query.queries.isEmpty()) // 快路径:空闲零开销
+    }
+
+    // ---------- 已下载登记(pending / 完成双路登记 / 对账补录) ----------
+
+    /** 在应用私有目录造一个真实存在的文件(downloadedKeys 存在性校验用)。 */
+    private fun realFile(name: String): File =
+        File(context.filesDir, name).apply {
+            parentFile?.mkdirs()
+            writeText("x")
+        }
+
+    @Test
+    fun download_with_key_writes_pending_record() = runTest {
+        source.downloadUrl = "https://dl.example.com/42.mp3"
+
+        downloader().download(track("webdav"), "webdav:42")
+
+        // pending 先于 download 返回落盘:进程死亡后可凭标题对账补录
+        assertEquals(mapOf("webdav:42" to "晴天"), registry.pendingRecords())
+    }
+
+    @Test
+    fun download_without_key_writes_no_pending() = runTest {
+        source.downloadUrl = "https://dl.example.com/42.mp3"
+
+        downloader().download(track("webdav")) // 无进度键
+
+        assertTrue(registry.pendingRecords().isEmpty())
+    }
+
+    @Test
+    fun download_complete_broadcast_records_registry_entry() = runTest {
+        source.downloadUrl = "https://dav.example.com/music/%E6%99%B4%E5%A4%A9%20%E7%89%88.mp3"
+        val downloader = downloader()
+
+        downloader.download(track("webdav"), "webdav:42")
+        shadowOf(requestOf(0L)).setStatus(DownloadManager.STATUS_SUCCESSFUL)
+        context.sendBroadcast(completeIntent(0L))
+        shadowOf(Looper.getMainLooper()).idle()
+
+        // 广播路(1/2):id→key 对账登记 key→path;MediaScanner 扫描行为不受影响
+        val path = downloader.localPathOf(0L)!!
+        File(path).parentFile?.mkdirs()
+        File(path).writeText("x")
+        assertEquals(setOf("webdav:42"), downloader.downloadedKeys())
+        assertTrue(
+            ShadowMediaScannerConnection.getSavedPaths().any {
+                it.endsWith("晴天 版.mp3") && it.contains("M_PLAYER")
+            },
+        )
+    }
+
+    @Test
+    fun progress_successful_records_registry_and_broadcast_path_is_idempotent() = runTest {
+        source.downloadUrl = "https://dl.example.com/42.mp3"
+        val query = FakeStatusQuery()
+        val downloader = TrackDownloader(
+            context = context,
+            manager = manager,
+            authHeaderFor = webDavAuth,
+            registry = registry,
+            queryStatusOrNull = { query(it) },
+        )
+        downloader.download(track("webdav"), "webdav:42")
+        // 注入查询与 shadow 双双置成功:注入假体驱动 100 上报,shadow 供 localPathOf 取真实路径
+        query.put(0L, DownloadStatus(DownloadManager.STATUS_SUCCESSFUL, 1_000L, 1_000L))
+        shadowOf(requestOf(0L)).setStatus(DownloadManager.STATUS_SUCCESSFUL)
+
+        assertEquals(mapOf("webdav:42" to 100), downloader.progressSnapshot())
+        val path = downloader.localPathOf(0L)!!
+        File(path).parentFile?.mkdirs()
+        File(path).writeText("x")
+        assertEquals(setOf("webdav:42"), downloader.downloadedKeys())
+
+        // 广播路冗余双写:record 幂等,登记仍是一条;扫描照常触发
+        context.sendBroadcast(completeIntent(0L))
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(setOf("webdav:42"), downloader.downloadedKeys())
+        assertTrue(ShadowMediaScannerConnection.getSavedPaths().isNotEmpty())
+    }
+
+    @Test
+    fun reconcile_unique_title_match_records_and_consumes_pending() = runTest {
+        val file = realFile("M_PLAYER/晴天.mp3")
+        val downloader = TrackDownloader(
+            context = context,
+            manager = manager,
+            authHeaderFor = webDavAuth,
+            registry = registry,
+            successfulTasksOrNull = { listOf("晴天" to file.absolutePath) },
+        )
+        registry.recordPending("k1", "晴天")
+
+        downloader.reconcilePending()
+
+        // 唯一匹配:登记生效,pending 被消费(读+清空后未重录)
+        assertEquals(setOf("k1"), downloader.downloadedKeys())
+        assertTrue(registry.pendingRecords().isEmpty())
+    }
+
+    @Test
+    fun reconcile_duplicate_task_titles_are_skipped_conservatively() = runTest {
+        val file = realFile("M_PLAYER/晴天.mp3")
+        val downloader = TrackDownloader(
+            context = context,
+            manager = manager,
+            authHeaderFor = webDavAuth,
+            registry = registry,
+            // 两个成功任务同标题:归属歧义,错误打 ✓ 比漏打 ✓ 更糟 → 全部跳过
+            successfulTasksOrNull = {
+                listOf("晴天" to file.absolutePath, "晴天" to file.absolutePath)
+            },
+        )
+        registry.recordPending("k1", "晴天")
+
+        downloader.reconcilePending()
+
+        assertEquals(mapOf("k1" to "晴天"), registry.pendingRecords()) // 保留待下次
+        assertTrue(downloader.downloadedKeys().isEmpty())
+    }
+
+    @Test
+    fun reconcile_duplicate_pending_titles_are_skipped_conservatively() = runTest {
+        val file = realFile("M_PLAYER/晴天.mp3")
+        val downloader = TrackDownloader(
+            context = context,
+            manager = manager,
+            authHeaderFor = webDavAuth,
+            registry = registry,
+            successfulTasksOrNull = { listOf("晴天" to file.absolutePath) },
+        )
+        registry.recordPending("k1", "晴天")
+        registry.recordPending("k2", "晴天")
+
+        downloader.reconcilePending()
+
+        // 两条 pending 共享标题:无法断言 key↔任务 对应关系 → 全部保留、一条不登
+        assertEquals(mapOf("k1" to "晴天", "k2" to "晴天"), registry.pendingRecords())
+        assertTrue(downloader.downloadedKeys().isEmpty())
+    }
+
+    @Test
+    fun reconcile_no_matching_task_keeps_pending() = runTest {
+        val downloader = TrackDownloader(
+            context = context,
+            manager = manager,
+            authHeaderFor = webDavAuth,
+            registry = registry,
+            successfulTasksOrNull = { listOf("别的歌" to "/nonexistent/other.mp3") },
+        )
+        registry.recordPending("k1", "晴天")
+
+        downloader.reconcilePending()
+
+        // 无匹配(可能仍在下载/进程死亡前未完成):pending 原样保留
+        assertEquals(mapOf("k1" to "晴天"), registry.pendingRecords())
+        assertTrue(downloader.downloadedKeys().isEmpty())
     }
 
     // ---------- DownloadFileName ----------

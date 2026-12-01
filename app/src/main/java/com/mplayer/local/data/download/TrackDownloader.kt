@@ -36,13 +36,21 @@ import kotlinx.coroutines.CancellationException
  * 记入跟踪表;[progressSnapshot] 由在线页 ticker 每秒调用,查询系统下载器回报百分比给 VM。
  * 终态(成功/失败/任务被清)恰好上报一次后即解除跟踪;真实查询整体 try/catch,
  * 任何 ROM 差异异常都收敛为「查不到」,由宽限期逻辑兜底,单个任务异常不炸整轮轮询。
+ *
+ * 已下载登记([DownloadRegistry],行尾三态 + 防重复下载):入队即记 pending(key→标题),
+ * 完成经广播与快照**两路冗余**登记 key→本地路径(均幂等);进程死亡期间完成的下载由
+ * [reconcilePending] 按「标题唯一匹配」对账补录。
  */
 class TrackDownloader(
     context: Context,
     private val manager: SourceManager,
     private val authHeaderFor: (String) -> String? = { null },
+    /** 已下载登记表(ServiceLocator 单例注入):入队记 pending,完成两路冗余记 key→path。 */
+    private val registry: DownloadRegistry,
     /** 单任务状态查询注入点(单测用):null = 走真实 DownloadManager 查询(见 [queryStatus])。 */
     private val queryStatusOrNull: ((Long) -> DownloadStatus?)? = null,
+    /** 成功任务列表注入点(单测用,对账补录):null = 走真实查询(见 [successfulTasks])。 */
+    private val successfulTasksOrNull: (() -> List<Pair<String, String>>)? = null,
     /** 时钟注入点(单测用):入队宽限期判定取当前时刻。 */
     private val nowMs: () -> Long = System::currentTimeMillis,
 ) {
@@ -61,16 +69,25 @@ class TrackDownloader(
     /** 进度跟踪表:downloadId → (进度键, 入队时刻)。仅 [download] 带 progressKey 时记录。 */
     private val tracked: ConcurrentHashMap<Long, Enqueued> = ConcurrentHashMap()
 
+    /**
+     * downloadId → 进度键(仅带 progressKey 的入队记录)。**不随 [progressSnapshot] 解除跟踪**,
+     * 专供完成广播把 id 对账回 key 并写登记表;仅在广播消费成功后移除(进程内存活窗口内的对账用)。
+     */
+    private val keyByDownloadId = ConcurrentHashMap<Long, String>()
+
     /** 进度跟踪条目:[Enqueued.key] = UI 展示/去重键,[Enqueued.enqueuedAtMs] = 入队时刻(宽限期判定)。 */
     private data class Enqueued(val key: String, val enqueuedAtMs: Long)
 
-    /** 完成广播处理:查成功任务的本地路径 → MediaScanner 扫描(仅胶水,核心在 [localPathOf])。 */
+    /** 完成广播处理:查成功任务的本地路径 → 已下载登记 + MediaScanner 扫描(核心在 [localPathOf])。 */
     private val downloadCompleteReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             if (intent.action != DownloadManager.ACTION_DOWNLOAD_COMPLETE) return
             val id = intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1L)
             if (id < 0 || id !in enqueuedIds) return
             val path = localPathOf(id) ?: return
+            // 已下载登记(路 1/2,幂等):凭 id 找回进度键写登记表;keyByDownloadId 不随快照
+            // 解除跟踪,保证完成时(快照可能早已把该任务终态消费掉)此处仍可对账
+            keyByDownloadId.remove(id)?.let { key -> registry.record(key, path) }
             MediaScannerConnection.scanFile(appContext, arrayOf(path), arrayOf("audio/*"), null)
         }
     }
@@ -96,7 +113,12 @@ class TrackDownloader(
             ?: return Result.NOT_ALLOWED
         val id = enqueueDownload(track, url)
         enqueuedIds.add(id)
-        if (progressKey != null) tracked[id] = Enqueued(progressKey, nowMs())
+        if (progressKey != null) {
+            // pending 先于返回落盘:入队后立刻进程死亡也能凭标题对账补录;id→key 供完成广播对账
+            registry.recordPending(progressKey, track.title)
+            tracked[id] = Enqueued(progressKey, nowMs())
+            keyByDownloadId[id] = progressKey
+        }
         Result.STARTED
     } catch (e: CancellationException) {
         throw e
@@ -112,6 +134,37 @@ class TrackDownloader(
         queryLocalPath(downloadId)
     } catch (e: Exception) {
         null
+    }
+
+    /** 已下载登记键集(在线页行尾「✓ 已下载」与防重复下载守卫用)。 */
+    fun downloadedKeys(): Set<String> = registry.downloadedKeys()
+
+    /**
+     * 进程死亡期完成下载的对账补录(在线页 VM init 在 IO 调一次):
+     * 读出全部 pending(key,title)并清空,再对本应用全部成功任务按**标题**对账 ——
+     * - 唯一匹配且无其他 pending 共享该标题 → 登记 key→path,pending 消费;
+     * - 歧义(多任务同标题 / 多 pending 同标题)→ 保守跳过并保留 pending
+     *   (错误打 ✓ 比漏打 ✓ 更糟,宁可让用户多下一次);
+     * - 无匹配 → 保留 pending 等下次(任务可能仍在下载/下一周期再对)。
+     */
+    suspend fun reconcilePending() {
+        val pending = registry.pendingRecords() // 读 + 清空,保留项在下方重写回登记表
+        if (pending.isEmpty()) return
+        val tasks = taskSource()
+        if (tasks.isEmpty()) {
+            // 无成功任务可对账(全失败/查询异常):全部原样保留
+            pending.forEach { (key, title) -> registry.recordPending(key, title) }
+            return
+        }
+        for ((key, title) in pending) {
+            val titlePendingCount = pending.values.count { it == title }
+            val matches = tasks.filter { it.first == title }
+            if (matches.size == 1 && titlePendingCount == 1) {
+                registry.record(key, matches.single().second)
+            } else {
+                registry.recordPending(key, title) // 歧义/无匹配:保留待下次
+            }
+        }
     }
 
     // ---------- 下载进度(App 内百分比) ----------
@@ -153,6 +206,9 @@ class TrackDownloader(
                 DownloadManager.STATUS_SUCCESSFUL -> {
                     snapshot[enqueued.key] = PROGRESS_DONE
                     tracked.remove(id)
+                    // 已下载登记(路 2/2,幂等):与 100 上报同一分支顺手登记;
+                    // 此刻取不到路径(个别 ROM/时序)则不记,由完成广播补录,两路都不行则该曲保持可下载
+                    localPathOf(id)?.let { path -> registry.record(enqueued.key, path) }
                 }
 
                 DownloadManager.STATUS_FAILED -> {
@@ -214,6 +270,44 @@ class TrackDownloader(
     private fun statusQuery(id: Long): DownloadStatus? {
         val injected = queryStatusOrNull ?: return queryStatus(id)
         return injected(id)
+    }
+
+    /** 成功任务列表:注入优先(单测),否则走真实实现。 */
+    private fun taskSource(): List<Pair<String, String>> {
+        val injected = successfulTasksOrNull ?: return successfulTasks()
+        return injected()
+    }
+
+    /**
+     * 真实成功任务实现:无过滤查询(DownloadManager 天然只返回**本应用**发起的任务),
+     * 逐行读成功任务的标题 + 本地路径;单行异常隔离跳过,整表异常 → 空表(对账放弃,pending 保留)。
+     */
+    private fun successfulTasks(): List<Pair<String, String>> = try {
+        downloadManager.query(DownloadManager.Query()).use { cursor ->
+            buildList {
+                while (cursor.moveToNext()) {
+                    try {
+                        if (cursor.getInt(
+                                cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS),
+                            ) != DownloadManager.STATUS_SUCCESSFUL
+                        ) {
+                            continue
+                        }
+                        val title = cursor.getString(
+                            cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_TITLE),
+                        ) ?: continue
+                        val localUri = cursor.getString(
+                            cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_LOCAL_URI),
+                        ) ?: continue
+                        localPathOfUri(localUri)?.let { add(title to it) }
+                    } catch (e: Exception) {
+                        continue // 单行异常(ROM 差异/列缺失)只丢该行
+                    }
+                }
+            }
+        }
+    } catch (e: Exception) {
+        emptyList()
     }
 
     /**

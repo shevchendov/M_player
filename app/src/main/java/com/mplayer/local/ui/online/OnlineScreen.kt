@@ -29,6 +29,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mplayer.local.data.source.SourceEntry
 import com.mplayer.local.data.source.SourceTrack
 import com.mplayer.local.ui.components.BottomListPadding
+import com.mplayer.local.ui.components.CheckIcon
 import com.mplayer.local.ui.components.DownloadIcon
 import com.mplayer.local.ui.components.MinTouchSize
 import com.mplayer.local.ui.components.TapText
@@ -45,8 +46,9 @@ private const val TOAST_DISPLAY_MS = 2000L
  * - 顶栏 = 三源选择条(选中方括号实心,未选中置灰,风格同设置页档位切换);
  * - 选中源未配置 → 空态「未配置音源 [去设置]」;
  * - 搜索模式(Jamendo/自定义):搜索框(样式对齐 LibraryScreen)+ 结果列表
- *   (TrackRow 风格纯文字行,行尾下载键为纯矢量图标仅 canDownload 源显示,canLoadMore 时列表尾「加载更多」;
- *   下载中该位置替换为等宽百分比文本且不可点击,完成/失败恢复 ⬇ 图标);
+ *   (TrackRow 风格纯文字行,canLoadMore 时列表尾「加载更多」);
+ * - 行尾三态(仅 canDownload 源,优先级 下载中 > 已下载 > 默认):
+ *   ⬇ 未下载(可点)→ 百分比 下载中(不可点)→ ✓ 已下载(不可点,弱化灰,持久登记表);
  * - 浏览模式(WebDAV):当前路径标题 +「↑」上级 + 条目列表(目录行尾「/」,文件点按播放);
  * - 进度轮询:在线页前台每秒经 [OnlineViewModel.refreshProgress] 拉一次系统下载器快照,
  *   离开本组合即自动取消(VM 与下载器仍持有真相,重新进入自动接管);
@@ -194,11 +196,13 @@ private fun SearchPane(state: OnlineUiState, model: OnlineViewModel) {
                 contentPadding = PaddingValues(bottom = BottomListPadding),
             ) {
                 itemsIndexed(state.results) { i, track ->
+                    val key = downloadKeyOf(track)
                     OnlineTrackRow(
                         index = i,
                         track = track,
                         canDownload = model.selectedCanDownload,
-                        progressPercent = state.downloadProgress[downloadKeyOf(track)],
+                        progressPercent = state.downloadProgress[key],
+                        downloaded = key in state.downloadedKeys,
                         onClick = { model.playAt(i) },
                         onDownload = { model.downloadAt(i) },
                     )
@@ -274,6 +278,7 @@ private fun BrowsePane(state: OnlineUiState, model: OnlineViewModel) {
                         entry = entry,
                         canDownload = model.selectedCanDownload,
                         progressPercent = state.downloadProgress[entry.path],
+                        downloaded = entry.path in state.downloadedKeys,
                         onClick = { model.openEntry(entry) },
                         onDownload = { model.downloadAt(i) },
                     )
@@ -285,9 +290,11 @@ private fun BrowsePane(state: OnlineUiState, model: OnlineViewModel) {
 }
 
 /**
- * 在线曲目行(TrackRow 风格纯文字):序号 + 标题/艺术家,行尾下载键为矢量图标仅 canDownload 源显示。
- * [progressPercent] 非空 = 下载中:48dp 热区替换为等宽百分比文本且**不可点击**(防重复入队),
- * 固定 48dp 盒子保持行高稳定(标题列 weight(1f) 吸收宽度,无位移);null = 常规 ⬇ 下载键。
+ * 在线曲目行(TrackRow 风格纯文字):序号 + 标题/艺术家。行尾三态(优先级 下载中 > 已下载 > 默认):
+ * - [progressPercent] 非空 = 下载中:48dp 热区替换为等宽百分比文本且**不可点击**(防重复入队);
+ * - 否则 [downloaded] = 已下载:48dp 盒子居中 [CheckIcon](弱化灰,**不可点击**,登记表持久);
+ * - 否则默认:⬇ 下载键(纯矢量图标)仅 canDownload 源显示。
+ * 固定 48dp 盒子保持行高稳定(标题列 weight(1f) 吸收宽度,无位移)。
  */
 @Composable
 private fun OnlineTrackRow(
@@ -295,6 +302,7 @@ private fun OnlineTrackRow(
     track: SourceTrack,
     canDownload: Boolean,
     progressPercent: Int?,
+    downloaded: Boolean,
     onClick: () -> Unit,
     onDownload: () -> Unit,
 ) {
@@ -317,27 +325,41 @@ private fun OnlineTrackRow(
             Text(track.artist ?: "—", style = MplayerType.trackMeta, color = c.inkDim, maxLines = 1)
         }
         if (canDownload) {
-            if (progressPercent != null) {
-                // 下载中:等宽百分比,不可点击;48dp 盒子尺寸不变,行高/热区稳定
-                Box(
-                    modifier = Modifier.size(MinTouchSize),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = "$progressPercent%",
-                        style = MplayerType.trackMeta,
-                        color = c.ink,
-                    )
+            when {
+                progressPercent != null -> {
+                    // 下载中:等宽百分比,不可点击;48dp 盒子尺寸不变,行高/热区稳定
+                    Box(
+                        modifier = Modifier.size(MinTouchSize),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "$progressPercent%",
+                            style = MplayerType.trackMeta,
+                            color = c.ink,
+                        )
+                    }
                 }
-            } else {
-                // 下载键:纯矢量图标(⬇ 字形有 emoji 劫持风险,见 GlyphIcons.kt)+ 48dp 热区
-                Box(
-                    modifier = Modifier
-                        .size(MinTouchSize)
-                        .clickable(onClick = onDownload),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    DownloadIcon(color = c.ink, size = 16.dp)
+
+                downloaded -> {
+                    // 已下载:对勾弱化灰、不可点(登记表持久,防重复下载浪费空间)
+                    Box(
+                        modifier = Modifier.size(MinTouchSize),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        CheckIcon(color = c.inkDim, size = 16.dp)
+                    }
+                }
+
+                else -> {
+                    // 下载键:纯矢量图标(⬇ 字形有 emoji 劫持风险,见 GlyphIcons.kt)+ 48dp 热区
+                    Box(
+                        modifier = Modifier
+                            .size(MinTouchSize)
+                            .clickable(onClick = onDownload),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        DownloadIcon(color = c.ink, size = 16.dp)
+                    }
                 }
             }
         }
@@ -345,14 +367,16 @@ private fun OnlineTrackRow(
 }
 
 /**
- * 目录/文件条目行:目录行尾「/」整行下钻;文件点按播放,行尾下载键(矢量图标)。
- * [progressPercent] 语义同 [OnlineTrackRow]:非空 = 下载中(百分比、不可点击),null = 常规 ⬇。
+ * 目录/文件条目行:目录行尾「/」整行下钻;文件点按播放。行尾三态语义同 [OnlineTrackRow]:
+ * [progressPercent] 非空 = 下载中(百分比、不可点),[downloaded] = 已下载(✓ 弱化灰、不可点),
+ * 否则默认 ⬇ 下载键。
  */
 @Composable
 private fun OnlineEntryRow(
     entry: SourceEntry,
     canDownload: Boolean,
     progressPercent: Int?,
+    downloaded: Boolean,
     onClick: () -> Unit,
     onDownload: () -> Unit,
 ) {
@@ -372,27 +396,41 @@ private fun OnlineEntryRow(
             modifier = Modifier.weight(1f),
         )
         if (!entry.isDirectory && canDownload) {
-            if (progressPercent != null) {
-                // 下载中:等宽百分比,不可点击;48dp 盒子尺寸不变,行高/热区稳定
-                Box(
-                    modifier = Modifier.size(MinTouchSize),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = "$progressPercent%",
-                        style = MplayerType.trackMeta,
-                        color = c.ink,
-                    )
+            when {
+                progressPercent != null -> {
+                    // 下载中:等宽百分比,不可点击;48dp 盒子尺寸不变,行高/热区稳定
+                    Box(
+                        modifier = Modifier.size(MinTouchSize),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "$progressPercent%",
+                            style = MplayerType.trackMeta,
+                            color = c.ink,
+                        )
+                    }
                 }
-            } else {
-                // 下载键:纯矢量图标(⬇ 字形有 emoji 劫持风险,见 GlyphIcons.kt)+ 48dp 热区
-                Box(
-                    modifier = Modifier
-                        .size(MinTouchSize)
-                        .clickable(onClick = onDownload),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    DownloadIcon(color = c.ink, size = 16.dp)
+
+                downloaded -> {
+                    // 已下载:对勾弱化灰、不可点(登记表持久,防重复下载浪费空间)
+                    Box(
+                        modifier = Modifier.size(MinTouchSize),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        CheckIcon(color = c.inkDim, size = 16.dp)
+                    }
+                }
+
+                else -> {
+                    // 下载键:纯矢量图标(⬇ 字形有 emoji 劫持风险,见 GlyphIcons.kt)+ 48dp 热区
+                    Box(
+                        modifier = Modifier
+                            .size(MinTouchSize)
+                            .clickable(onClick = onDownload),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        DownloadIcon(color = c.ink, size = 16.dp)
+                    }
                 }
             }
         }

@@ -32,6 +32,7 @@ import org.robolectric.RobolectricTestRunner
  * 用轮询等待(SettingsViewModelTest 同款 awaitFlag 手法,零新增依赖)。
  * 下载进度(方案 A):假 progress 用可变 backing map,[refreshProgress] 经 runBlocking 直调
  * (内部切真实 IO),终态消费/去重守卫/键格式均有覆盖。
+ * 已下载登记(三态行尾):假 downloadedKeys/reconcile 注入,覆盖 init 装载、100 并入、✓ 守卫。
  */
 @RunWith(RobolectricTestRunner::class)
 class OnlineViewModelTest {
@@ -100,6 +101,12 @@ class OnlineViewModelTest {
     /** 进度假快照的 backing map:VM 的 progress() 每次读取其当前内容拷贝(测试直接改写)。 */
     private val fakeProgress = LinkedHashMap<String, Int>()
 
+    /** 已下载登记假数据:VM 的 downloadedKeys() 每次读取其拷贝。 */
+    private val fakeDownloadedKeys = mutableSetOf<String>()
+
+    /** 对账注入点被调次数(断言 init 先对账后读表)。 */
+    private var reconcileCalls = 0
+
     /** 播放入口捕获:played = (入队曲目列表, 起播下标)。 */
     private var played: Pair<List<SourceTrack>, Int>? = null
 
@@ -122,6 +129,8 @@ class OnlineViewModelTest {
         manager = SourceManager(listOf(jamendo, webdav, custom))
         fakeDownload = FakeDownload()
         fakeProgress.clear()
+        fakeDownloadedKeys.clear()
+        reconcileCalls = 0
         played = null
     }
 
@@ -135,6 +144,8 @@ class OnlineViewModelTest {
         playSource = { tracks, index -> played = tracks to index },
         download = { track, key -> fakeDownload(track, key) },
         progress = { fakeProgress.toMap() },
+        downloadedKeys = { fakeDownloadedKeys.toSet() },
+        reconcileDownloads = { reconcileCalls++ },
     )
 
     /** 轮询等待条件成立(withContext(IO) 为真实线程;超时返回最后一次状态)。 */
@@ -557,6 +568,54 @@ class OnlineViewModelTest {
 
         assertEquals(mapOf("jamendo:1" to 0), model.state.value.downloadProgress)
         assertNull(model.state.value.toast)
+    }
+
+    // ---------- 已下载登记(三态行尾 + 防重复下载) ----------
+
+    @Test
+    fun init_reconciles_then_loads_downloaded_keys() {
+        fakeDownloadedKeys += "已有曲"
+        val model = newModel()
+
+        // init 在 IO 先对账补录、再读登记表(顺序由 init 块保证),经轮询等待装载完成
+        val s = awaitState(model) { it.downloadedKeys.isNotEmpty() }
+
+        assertEquals(setOf("已有曲"), s.downloadedKeys)
+        assertEquals(1, reconcileCalls)
+    }
+
+    @Test
+    fun refresh_progress_done_also_marks_downloaded() {
+        fakeDownloadedKeys += "已有曲"
+        jamendo.pages += listOf(SourceTrack("jamendo", "1", "曲一"))
+        val model = newModel()
+        // 装载屏障:等 init 写入完成,防其陈旧 update 覆盖后续合并结果
+        awaitState(model) { it.downloadedKeys == setOf("已有曲") }
+        startDownloadOfFirstResult(model)
+
+        fakeProgress["jamendo:1"] = 100
+        runBlocking { model.refreshProgress() }
+
+        // 100:键移除 + ✓ 并入已下载集合(登记表已由下载器在回报 100 前记录)
+        assertTrue(model.state.value.downloadProgress.isEmpty())
+        assertEquals(setOf("已有曲", "jamendo:1"), model.state.value.downloadedKeys)
+        assertEquals("下载完成", model.state.value.toast)
+    }
+
+    @Test
+    fun downloaded_key_blocks_download_at_entirely() {
+        fakeDownloadedKeys += "jamendo:1"
+        jamendo.pages += listOf(SourceTrack("jamendo", "1", "曲一"))
+        val model = newModel()
+        awaitState(model) { it.downloadedKeys.isNotEmpty() } // 装载屏障
+        model.setQuery("x")
+        model.search()
+        awaitState(model) { it.results.isNotEmpty() }
+
+        model.downloadAt(0) // ✓ 已下载:守卫直接 no-op(✓ 不可点之外的双保险)
+
+        assertEquals(0, fakeDownload.requested.size)
+        assertTrue(model.state.value.downloadProgress.isEmpty())
     }
 
     private companion object {

@@ -24,9 +24,10 @@ import kotlin.math.min
  * 与黑白极简风格冲突。故改用 Compose Canvas 直接画 Path:
  * 无图片/无 vector-xml 资源、零第三方依赖、直角硬边无底色,贴合等宽/线条美学。
  * 颜色统一跟随 [MplayerTheme.colors.ink],深浅色主题自动反转(浅色黑、深色白)。
+ * ✓(U+2713,见 [CheckIcon])同属 emoji 呈现类码点,同一理由走矢量。
  *
  * size 传 [Dp.Unspecified](默认)时按调用方 modifier/父约束定尺寸;
- * 各调用点自定大小以对齐原字形视觉:播放页传输键 ~28dp、迷你条 ~22dp、下载 ~16dp。
+ * 各调用点自定大小以对齐原字形视觉:播放页传输键 ~28dp、迷你条 ~22dp、下载/对勾 ~16dp。
  */
 
 /** 共用外壳:容器内按比例绘制;onDraw 以 (w, h) 归一化坐标(画布实际像素)为基准。 */
@@ -169,5 +170,33 @@ fun DownloadIcon(
             lineTo(w * 0.84f, h * 0.38f)
         }
         drawPath(head, color, style = stroke)
+    }
+}
+
+/**
+ * 已下载键:两段折线对勾 ✓ 的矢量版(✓ U+2713 属 emoji 呈现类,真机会被系统 emoji 字体
+ * 劫持成彩色图形 —— 与 round 4 ⏸ 教训同理,字符层面无法修复,故直接画 Path)。
+ * 线条描边风格与 [DownloadIcon] 一致(Butt 端帽、0.12·min 线宽);调用方常配 inkDim 弱化灰
+ * 表达「不可再点」。
+ */
+@Composable
+fun CheckIcon(
+    color: Color = MplayerTheme.colors.ink,
+    size: Dp = Dp.Unspecified,
+    modifier: Modifier = Modifier,
+) {
+    GlyphCanvas(color, size, modifier) { w, h ->
+        val stroke = Stroke(
+            width = min(w, h) * 0.12f,
+            cap = StrokeCap.Butt,
+            join = StrokeJoin.Miter,
+        )
+        // 对勾:两段折线(不闭合,描边)
+        val check = Path().apply {
+            moveTo(w * 0.18f, h * 0.55f)
+            lineTo(w * 0.42f, h * 0.78f)
+            lineTo(w * 0.85f, h * 0.22f)
+        }
+        drawPath(check, color, style = stroke)
     }
 }
