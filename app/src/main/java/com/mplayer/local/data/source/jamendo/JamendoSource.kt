@@ -17,9 +17,16 @@ import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Jamendo 在线音源(Task 2):
- * - 搜索与曲目详情走官方 v3.0 REST API,凭 [SourceConfigStore.jamendoClientId];
- * - 解析结果(含播放/下载直链)进内存缓存 [cache],search 与按 id 单查共同填充;
+ * Jamendo 在线音源(Task 2;M3-3 修复:混合回退搜索 + 免签直链合成):
+ * - 搜索走官方 v3.0 REST API,凭 [SourceConfigStore.jamendoClientId]。平台 /tracks 的服务端过滤
+ *   (search/namesearch/id 等)多年失效恒返回空,故采用「官方优先 + 回退兜底」混合策略:[search]
+ *   第 0 页先试官方全文搜索,非空直接采用(将来平台修复即自动回到全量全文结果);为空则回退为
+ *   namesearch 找艺人/歌单、再逐集合展开内嵌曲目(艺人在前、歌单在后,按 trackId 去重)。
+ * - 翻页一致性:[lastSearchQuery]/[lastSearchFallback] 记忆第 0 页判定的搜索模式,同一查询翻页时
+ *   跳过官方探测(免发一次必空请求);用实例字段即可,ViewModel 对同一音源的搜索在 IO 上串行。
+ * - 解析结果(含直链与下载许可)进内存缓存 [cache];播放直链缓存未命中时不再按 id 单查(平台
+ *   tracks?id 过滤同样失效),直接合成免签直链 prod-1.storage.jamendo.com/?trackid=<id>(实测免
+ *   token 返回 mp3 可播);下载直链缓存未命中返回 null(许可标记不可知,按「平台不允许」语义)。
  * - 平台无歌词源,[fetchLyrics] 固定返回 null(UI 落「暂无歌词」)。
  */
 class JamendoSource(
@@ -36,25 +43,64 @@ class JamendoSource(
     /** 内存缓存:trackId → 已解析曲目(含直链与下载许可)。 */
     private val cache = ConcurrentHashMap<String, CachedJamendoTrack>()
 
+    /** 上次搜索的查询词与模式(回退=true):第 0 页判定并记忆,同查询翻页消费,换查询后由第 0 页重置。 */
+    private var lastSearchQuery: String? = null
+    private var lastSearchFallback: Boolean = false
+
+    /**
+     * 混合搜索:
+     * - 第 0 页:先官方全文搜索(/tracks/?search=),非空 → 记忆「官方模式」并返回;为空 → 记忆
+     *   「回退模式」并走 [searchViaFallback]。
+     * - 翻页(page > 0):同一查询且记忆为回退 → 跳过官方探测直接回退路径(namesearch offset=3*page);
+     *   其余情况(官方模式,或正常流程不会出现的「换查询直接翻页」)一律按官方路径翻页
+     *   (offset=20*page),不改写记忆,交由下一次第 0 页搜索重新判定。
+     */
     override suspend fun search(query: String, page: Int): List<SourceTrack> {
         requireConfigured()
-        val url = "$API_BASE/tracks/?client_id=${enc(store.jamendoClientId)}" +
-            "&format=json&limit=$PAGE_SIZE&offset=${page * PAGE_SIZE}&search=${enc(query)}"
-        val tracks = parseRoot(fetchJson(url, "搜索失败"))
-        tracks.forEach { cache[it.trackId] = it }
+        val tracks: List<CachedJamendoTrack> = if (page == 0) {
+            // 第 0 页:先试官方全文搜索,按结果是否为空判定并记忆本次搜索模式
+            val official = fetchOfficialTracks(query, page)
+            if (official.isNotEmpty()) {
+                memoizeSearchMode(query, fallback = false)
+                official
+            } else {
+                memoizeSearchMode(query, fallback = true)
+                searchViaFallback(query, page)
+            }
+        } else {
+            if (lastSearchFallback && lastSearchQuery == query) {
+                searchViaFallback(query, page)
+            } else {
+                fetchOfficialTracks(query, page)
+            }
+        }
+        tracks.forEach { if (it.trackId.isNotBlank()) cache[it.trackId] = it }
         return tracks.map { it.toSourceTrack() }
     }
 
+    /**
+     * 播放直链:缓存命中 → 官方带签名 audio(audio 为空仍抛「播放地址缺失」,语义不变);
+     * 未命中 → 不再按 id 单查(平台 tracks?id 过滤服务端已失效),直接合成免签直链
+     * prod-1.storage.jamendo.com/?trackid=<id>&format=mp31(实测免 token 返回 mp3 可播),不发任何请求。
+     */
     override suspend fun resolvePlayUrl(trackId: String): String {
         requireConfigured()
-        val track = cache[trackId] ?: fetchTrackById(trackId)
-        if (track.audio.isBlank()) throw SourceException("播放地址缺失")
-        return track.audio
+        val track = cache[trackId]
+        if (track != null) {
+            if (track.audio.isBlank()) throw SourceException("播放地址缺失")
+            return track.audio
+        }
+        return "$STORAGE_BASE/?trackid=${enc(trackId)}&format=mp31"
     }
 
+    /**
+     * 下载直链:缓存命中 → allowed=false 或 audiodownload 为空返回 null,否则返回 audiodownload
+     * (语义不变);未命中 → 返回 null(按「平台不允许」语义):下载许可标记无法离线得知,
+     * 而按 id 查元数据的服务端过滤已失效,用户重新搜索到该曲后即可下载。
+     */
     override suspend fun resolveDownloadUrl(trackId: String): String? {
         requireConfigured()
-        val track = cache[trackId] ?: fetchTrackById(trackId)
+        val track = cache[trackId] ?: return null
         // 平台不允许下载,或 allowed=true 但 audiodownload 为空 → null
         if (!track.audioDownloadAllowed) return null
         return track.audioDownload.ifBlank { null }
@@ -65,26 +111,86 @@ class JamendoSource(
         return null
     }
 
-    /** 按 id 单查曲目并写入缓存;results 为空抛「曲目不存在」。 */
-    private fun fetchTrackById(trackId: String): CachedJamendoTrack {
-        val url = "$API_BASE/tracks/?client_id=${enc(store.jamendoClientId)}&id=${enc(trackId)}"
-        val first = parseRoot(fetchJson(url, "获取曲目失败")).firstOrNull()
-            ?: throw SourceException("曲目不存在")
-        cache[trackId] = first
-        return first
+    /** 记忆本次查询的搜索模式(官方/回退),翻页一致性依赖它;调用在 IO 上串行,无需加锁。 */
+    private fun memoizeSearchMode(query: String, fallback: Boolean) {
+        lastSearchQuery = query
+        lastSearchFallback = fallback
+    }
+
+    /** 官方全文搜索:/tracks/?...&search=(官方过滤服务端失效时返回空列表,由调用方决定是否回退)。 */
+    private fun fetchOfficialTracks(query: String, page: Int): List<CachedJamendoTrack> {
+        val url = "$API_BASE/tracks/?client_id=${enc(store.jamendoClientId)}" +
+            "&format=json&limit=$PAGE_SIZE&offset=${page * PAGE_SIZE}&search=${enc(query)}"
+        val body = fetchJson(url, "搜索失败")
+        return withParsedRoot(body) { root ->
+            root["results"]?.jsonArray?.map { parseTrack(it.jsonObject) } ?: emptyList()
+        }
     }
 
     /**
-     * 解析响应根:取 results[] 为曲目列表(字段缺失或空数组 → 空列表)。
-     * 响应体非法 JSON(代理劫持页、网关半截响应等)→ SourceException("解析失败"),
+     * 回退搜索:namesearch 找艺人(artists)与歌单(playlists)各前 [FALLBACK_PAGE_SIZE] 个,
+     * 逐集合拉取内嵌曲目(每集合取前 [FALLBACK_TRACKS_PER_COLLECTION] 首,缺 artist_name 用集合名兜底),
+     * 艺人曲目在前、歌单曲目在后,按 trackId 稳定去重合并。
+     */
+    private fun searchViaFallback(query: String, page: Int): List<CachedJamendoTrack> {
+        val merged = mutableListOf<CachedJamendoTrack>()
+        val seen = mutableSetOf<String>()
+        for (kind in listOf("artists", "playlists")) {
+            for ((collectionId, collectionName) in fetchCollections(kind, query, page)) {
+                fetchCollectionTracks(kind, collectionId, collectionName).forEach { track ->
+                    if (track.trackId.isNotBlank() && seen.add(track.trackId)) merged += track
+                }
+            }
+        }
+        return merged
+    }
+
+    /**
+     * namesearch 集合列表(艺人/歌单通用):offset = [FALLBACK_PAGE_SIZE]*page;
+     * 返回 (集合id, 集合名) 对,集合名用作其内嵌曲目缺失 artist_name 时的歌手兜底。
+     */
+    private fun fetchCollections(kind: String, query: String, page: Int): List<Pair<String, String>> {
+        val url = "$API_BASE/$kind?client_id=${enc(store.jamendoClientId)}" +
+            "&format=json&limit=$FALLBACK_PAGE_SIZE&offset=${page * FALLBACK_PAGE_SIZE}" +
+            "&namesearch=${enc(query)}"
+        val body = fetchJson(url, "搜索失败")
+        return withParsedRoot(body) { root ->
+            root["results"]?.jsonArray
+                ?.mapNotNull { el ->
+                    val obj = el.jsonObject
+                    val collectionId = obj.str("id")
+                    if (collectionId.isBlank()) null else collectionId to obj.str("name")
+                }
+                ?: emptyList()
+        }
+    }
+
+    /** 拉取单个集合(艺人/歌单)的内嵌曲目,每集合最多 [FALLBACK_TRACKS_PER_COLLECTION] 首。 */
+    private fun fetchCollectionTracks(
+        kind: String,
+        collectionId: String,
+        collectionName: String,
+    ): List<CachedJamendoTrack> {
+        val url = "$API_BASE/$kind/tracks?client_id=${enc(store.jamendoClientId)}" +
+            "&format=json&id=${enc(collectionId)}"
+        val body = fetchJson(url, "搜索失败")
+        return withParsedRoot(body) { root ->
+            root["results"]?.jsonArray?.firstOrNull()?.jsonObject
+                ?.get("tracks")?.jsonArray
+                ?.take(FALLBACK_TRACKS_PER_COLLECTION)
+                ?.map { parseTrack(it.jsonObject, fallbackArtist = collectionName) }
+                ?: emptyList()
+        }
+    }
+
+    /**
+     * 解析响应体为根 JSON 对象并交给 [block] 提取结果;
+     * 响应体非法 JSON(代理劫持页、网关半截响应等)或字段类型不符 → SourceException("解析失败"),
      * 避免解析异常绕过统一中文错误映射逃逸到上层。
      */
-    private fun parseRoot(body: String): List<CachedJamendoTrack> =
+    private inline fun <T> withParsedRoot(body: String, block: (JsonObject) -> T): T =
         try {
-            Json.parseToJsonElement(body)
-                .jsonObject["results"]?.jsonArray
-                ?.map { parseTrack(it.jsonObject) }
-                ?: emptyList()
+            block(Json.parseToJsonElement(body).jsonObject)
         } catch (e: SerializationException) {
             throw SourceException("解析失败", e)
         } catch (e: IllegalArgumentException) {
@@ -92,18 +198,24 @@ class JamendoSource(
             throw SourceException("解析失败", e)
         }
 
-    /** 动态取字段解析单首曲目;duration 为秒(缺失按 0),null 值按空串。 */
-    private fun parseTrack(obj: JsonObject): CachedJamendoTrack {
-        fun str(key: String): String = obj[key]?.jsonPrimitive?.contentOrNull ?: ""
+    /** 动态取字符串字段;缺失或 null 按空串(非字符串类型由 [withParsedRoot] 统一兜「解析失败」)。 */
+    private fun JsonObject.str(key: String): String =
+        this[key]?.jsonPrimitive?.contentOrNull ?: ""
+
+    /**
+     * 动态取字段解析单首曲目;duration 为秒(缺失按 0),null 值按空串;
+     * [fallbackArtist] 为嵌套曲目(艺人/歌单内)缺 artist_name 时的歌手兜底。
+     */
+    private fun parseTrack(obj: JsonObject, fallbackArtist: String? = null): CachedJamendoTrack {
         return CachedJamendoTrack(
-            trackId = str("id"),
-            title = str("name"),
-            artist = str("artist_name").ifBlank { null },
-            album = str("album_name").ifBlank { null },
-            durationMs = str("duration").toLongOrNull()?.times(1000L) ?: 0L,
-            audio = str("audio"),
-            audioDownload = str("audiodownload"),
-            audioDownloadAllowed = str("audiodownload_allowed").toBooleanStrictOrNull() ?: false,
+            trackId = obj.str("id"),
+            title = obj.str("name"),
+            artist = obj.str("artist_name").ifBlank { null } ?: fallbackArtist?.ifBlank { null },
+            album = obj.str("album_name").ifBlank { null },
+            durationMs = obj.str("duration").toLongOrNull()?.times(1000L) ?: 0L,
+            audio = obj.str("audio"),
+            audioDownload = obj.str("audiodownload"),
+            audioDownloadAllowed = obj.str("audiodownload_allowed").toBooleanStrictOrNull() ?: false,
         )
     }
 
@@ -147,6 +259,15 @@ class JamendoSource(
 
     private companion object {
         const val API_BASE = "https://api.jamendo.com/v3.0"
+
+        /** 免签音频直链域(实测 ?trackid=<id>&format=mp31 无需 token 即可播)。 */
+        const val STORAGE_BASE = "https://prod-1.storage.jamendo.com"
         const val PAGE_SIZE = 20
+
+        /** 回退搜索每页拉取的集合数(艺人/歌单各取这么多,namesearch offset = 该值*page)。 */
+        const val FALLBACK_PAGE_SIZE = 3
+
+        /** 回退搜索每个集合(艺人/歌单)最多展开的曲目数。 */
+        const val FALLBACK_TRACKS_PER_COLLECTION = 10
     }
 }
