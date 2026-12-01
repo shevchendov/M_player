@@ -63,6 +63,11 @@ class LibraryViewModelTest {
 
         override suspend fun deleteById(id: Long) {
             deletedIds += id
+            // 模拟真实 DB 行删除:底层为可变表时同步移除该行 —— F1 修复路径
+            // (Search 一次性 flow 重跑)读到的是删除后的新结果
+            (flow as? MutableStateFlow<List<TrackEntity>>) ?.let { db ->
+                db.value = db.value.filterNot { it.id == id }
+            }
         }
     }
 
@@ -125,6 +130,28 @@ class LibraryViewModelTest {
         model.onPermissionResult(granted = true)
         advanceUntilIdle()
         assertTrue(model.state.value is LibraryUiState.Error)
+    }
+
+    @Test
+    fun on_song_file_deleted_refreshes_one_shot_search_results() = runTest(dispatcher) {
+        val a = track("uri-a").copy(id = 1L)
+        val b = track("uri-b").copy(id = 2L)
+        val queries = FakeQueries(MutableStateFlow(listOf(a, b)))
+        val model = LibraryViewModel(queries = queries, refresh = { refreshCount++ })
+        model.onPermissionResult(granted = true)
+        advanceUntilIdle()
+        model.search("a") // 进入搜索模式(一次性 flow)
+        advanceUntilIdle()
+        assertEquals(listOf(a, b), (model.state.value as LibraryUiState.Ready).tracks)
+
+        model.onSongFileDeleted(trackId = 1L)
+        advanceUntilIdle()
+
+        // F1 修复:Search flow emit 一次即完成,Room 失效通知不会重跑查询;
+        // 删除收尾重进 collectCurrent 重跑 search —— 陈旧行必须从结果消失
+        // (修复前:结果仍含 a,播放命中缺文件、再删报「删除失败」)
+        assertEquals(listOf(b), (model.state.value as LibraryUiState.Ready).tracks)
+        assertEquals(listOf(1L), queries.deletedIds)
     }
 
     @Test

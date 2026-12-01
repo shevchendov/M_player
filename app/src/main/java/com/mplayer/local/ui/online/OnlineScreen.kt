@@ -446,7 +446,7 @@ private fun RowScope.DownloadStateTrailing(
 /**
  * 在线曲目行(TrackRow 风格纯文字):序号 + 标题/艺术家,行尾多态见 [DownloadStateTrailing]。
  * Round B 长按删除:[onLongClickReveal] 非 null(= 已下载行)→ 长按经 [RevealableRow] 在
- * 行左侧滑出「删除」按钮;行体点按在展开态仅收起(调用方在 [onClick] 里分派);
+ * 行右侧滑出「删除」按钮;行体点按在展开态仅收起(调用方在 [onClick] 里分派);
  * null(未下载行)→ 无长按语义、无按钮,原纯点按行。
  */
 @OptIn(ExperimentalFoundationApi::class)

@@ -103,13 +103,18 @@ class LibraryViewModel(
      * ① 删 DB 行:LOCAL 行重扫对账也会清,但 **DOWNLOADED 行对账器永不碰**(设计 §5),
      *   必须直删防幽灵行,故统一先删行再重扫;
      * ② 重扫对账:MediaStore 已无该文件,顺带清其他脏行(既有刷新机制);
-     * Room flow 自动重发 → 列表即时刷新。全程 runCatching:DB 异常绝不崩 UI
-     * (最坏情形 = 幽灵行残留到下次重扫,与既有行为一致)。
+     * ③ 重进收集([collectCurrent]):Flat/Grouped 是 Room flow,DB 失效自动重发;
+     *   **Search 是一次性 flow**(emit 后即完成),Room 失效通知不会重跑查询 —— 不重进
+     *   则搜索结果停留陈旧行(F1 回归缺陷:播放命中缺文件、再删报「删除失败」)。
+     *   对 Room flow 模式重进亦幂等(取消旧收集重挂同 flow,无状态残留)。
+     *   全程 runCatching:DB 异常绝不崩 UI(最坏情形 = 幽灵行残留到下次重扫,与既有
+     *   行为一致)。
      */
     fun onSongFileDeleted(trackId: Long) {
         viewModelScope.launch {
             runCatching { queries.deleteById(trackId) }
             runCatching { refresh() }
+            collectCurrent()
         }
     }
 

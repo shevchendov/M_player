@@ -47,8 +47,8 @@ fun progressFraction(positionMs: Long, durationMs: Long): Float {
 private val REVEAL_BUTTON_WIDTH = 64.dp
 
 /**
- * 长按删除行容器(Round B 统一手势):包裹歌曲行内容,行处于展开态时**左侧滑出**
- * 「删除」按钮(行内,不跳页),点按钮执行删除;未展开时零占位,行内容保持原布局。
+ * 长按删除行容器(Round B 统一手势;按钮居**行右缘**):包裹歌曲行内容,行处于展开态时
+ * **右侧滑出**「删除」按钮(行内,不跳页),点按钮执行删除;未展开时零占位,行内容保持原布局。
  *
  * - [revealed] = 本行是否展开;同一列表同时只允许一行展开(调用方以 pane 级
  *   `revealedKey` 键控,展开另一行前先收起上一行);
@@ -56,7 +56,7 @@ private val REVEAL_BUTTON_WIDTH = 64.dp
  * - 长按手势**不在本容器** —— 由调用方挂在行内容上(`combinedClickable`),且仅对有
  *   可删产物的行提供(乐库歌曲行/在线已下载行;⬇ 行无物可删、目录行无文件语义);
  * - [content] = 原行内容:在容器 Row 内占 `weight(1f)`,宽度被按钮挤压即「滑出」动画
- *   (expandHorizontally/shrinkHorizontally)。
+ *   (内容向左让位,按钮自右缘向左展开 —— expandFrom/shrinkTowards 均 End)。
  *
  * 视觉:ink 边框 + paper 底 + ink 文字(线条美学,无 material 默认色)。
  */
@@ -75,10 +75,12 @@ fun RevealableRow(
             .height(IntrinsicSize.Min),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        content()
         AnimatedVisibility(
             visible = revealed,
-            enter = expandHorizontally() + fadeIn(),
-            exit = shrinkHorizontally() + fadeOut(),
+            // 右缘锚定:按钮自行右缘向左展开/收回(内容向左让位),方向与右侧布局一致
+            enter = expandHorizontally(expandFrom = Alignment.End) + fadeIn(),
+            exit = shrinkHorizontally(shrinkTowards = Alignment.End) + fadeOut(),
         ) {
             Box(
                 Modifier
@@ -92,7 +94,6 @@ fun RevealableRow(
                 Text(text = "删除", style = MplayerType.trackMeta, color = c.ink, maxLines = 1)
             }
         }
-        content()
     }
 }
 
@@ -101,7 +102,7 @@ fun RevealableRow(
  *
  * Round B 长按删除(可选,默认关闭 —— 歌单详情等「列表」场景不启用,歌单记录 ≠ 歌曲文件):
  * - [onLongClick] 非 null → 行改挂 `combinedClickable`(点按 = [onClick],长按 = 展开);
- *   行被 [RevealableRow] 包裹,[revealed] 时左侧滑出「删除」按钮;
+ *   行被 [RevealableRow] 包裹,[revealed] 时右侧滑出「删除」按钮;
  * - 展开行的收起语义由调用方实现(推荐最小集,见 LibrarySongList/OnlinePane KDoc):
  *   行体点按仅收起不触发播放、长按别行切换、滚动收起、点删除执行并收起;
  * - [onLongClick] null(默认)→ 原纯点按行,零行为变化。

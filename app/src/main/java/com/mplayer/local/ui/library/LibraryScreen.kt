@@ -35,6 +35,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -353,7 +354,7 @@ fun LibraryScreen(
  * 曲库歌曲列表(乐库平铺/歌手/专辑/文件夹二级页/搜索五处共用,Round B 长按删除统一入口)。
  *
  * 长按删除交互契约(用户拍板设计;在线已下载行同款手势,见 OnlinePane):
- * - **长按歌曲行** → 该行左侧滑出「删除」按钮(行内,不跳页),点按钮执行删除;
+ * - **长按歌曲行** → 该行右侧滑出「删除」按钮(行内,不跳页),点按钮执行删除;
  * - **展开态 = pane 级 [revealedKey]**:同一时间只允许一行展开,长按别行自动切换;
  * - **收起语义(本实现取的最小一致集,KDoc 存档)**:
  *   ① 展开行的行体点按 —— 仅收起,**不触发播放**(防误触);
@@ -363,6 +364,9 @@ fun LibraryScreen(
  *   ⑤ 切 Tab / 进出搜索页 —— 组合重建,展开态归零。
  *   背景点按经 Box `clickable(indication = null)` 实现:子行先消费各自点按,
  *   只有未被子行消费的空白点按才会落进来收起,互不干扰。
+ * - **防双击(M2)**:删除在途(IO 或系统确认窗)时,「删除」按钮再点 = no-op;
+ *   pending 目标行 id 经 rememberSaveable 存活(M3),旋转/进程重建后确认窗结果
+ *   仍能正确收尾。
  * - 删除分派(SongDeleter,全部外部调用 try/catch 隔离,失败只 toast 不崩):
  *   Android 11+ `createDeleteRequest` 系统确认窗(RESULT_OK 后系统已删 → 清 DB 行 + 重扫
  *   + toast「已删除」;RESULT_CANCELED no-op);Android 10 先直删、被分区存储拒绝 →
@@ -380,8 +384,14 @@ private fun LibrarySongList(
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
     var revealedKey by remember { mutableStateOf<String?>(null) }
-    // 系统确认窗在途的删除目标(uri → DB 行 id):回调里恢复「删的是哪首」
-    var pendingConfirm by remember { mutableStateOf<Pair<Uri, Long>?>(null) }
+    // M3:系统确认窗在途的 DB 行 id,经 rememberSaveable 存活 —— 旋转/进程重建后结果
+    // 回调才到达,若不持久则文件已删而 DB 行未清(DOWNLOADED 幽灵行)。只存行 id:
+    // uri 在 launch 前已消费,回调收尾只需要 trackId(简化且天然可 saveable)。
+    var pendingConfirmTrackId by rememberSaveable { mutableStateOf<Long?>(null) }
+    // M2 防双击:IO 删除进行中或系统确认窗在途时,删除按钮再点 = no-op(防重复
+    // launch、pending 目标被覆盖、第二个 RESULT_OK 落空丢清理)。Confirm 分支保持
+    // true(窗在途),结果回调统一复位;Dirty-uri 提前 return 不置位。
+    var deleteInFlight by remember { mutableStateOf(false) }
 
     fun toast(message: String) {
         Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
@@ -392,18 +402,22 @@ private fun LibrarySongList(
     val confirmLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartIntentSenderForResult(),
     ) { result ->
-        val confirmed = pendingConfirm
-        pendingConfirm = null
-        if (confirmed != null && result.resultCode == Activity.RESULT_OK) {
+        val confirmedTrackId = pendingConfirmTrackId
+        pendingConfirmTrackId = null
+        deleteInFlight = false // M2:确认窗了结(确认或取消),删除通道恢复
+        if (confirmedTrackId != null && result.resultCode == Activity.RESULT_OK) {
             revealedKey = null
             toast("已删除")
-            onSongFileDeleted(confirmed.second)
+            onSongFileDeleted(confirmedTrackId)
         }
     }
 
     fun deleteTrack(track: TrackEntity) {
-        // sourceUri 由扫描器按 MediaStore 行构造(content://media/...),解析失败 = 脏行,走失败分支
+        if (deleteInFlight) return // M2:上一笔删除未了结,吞掉重复点按
+        // sourceUri 由扫描器按 MediaStore 行构造(content://media/...),解析失败 = 脏行,
+        // 走失败分支(尚未进入删除流程,不置 in-flight 位)
         val uri = runCatching { Uri.parse(track.sourceUri) }.getOrNull() ?: return toast("删除失败")
+        deleteInFlight = true
         val deleter = SongDeleter(context.contentResolver)
         scope.launch {
             // MediaStore binder 调用切 IO;状态写回与 toast 已回到 Main
@@ -416,17 +430,22 @@ private fun LibrarySongList(
             }
             when (outcome) {
                 is SongDeleteOutcome.Confirm -> {
-                    pendingConfirm = uri to track.id
+                    pendingConfirmTrackId = track.id
                     confirmLauncher.launch(IntentSenderRequest.Builder(outcome.sender).build())
+                    // deleteInFlight 保持 true:系统确认窗在途,结果回调统一复位
                 }
 
                 SongDeleteOutcome.Deleted -> {
                     revealedKey = null
                     toast("已删除")
                     onSongFileDeleted(track.id)
+                    deleteInFlight = false
                 }
 
-                SongDeleteOutcome.Failed -> toast("删除失败")
+                SongDeleteOutcome.Failed -> {
+                    toast("删除失败")
+                    deleteInFlight = false
+                }
             }
         }
     }
