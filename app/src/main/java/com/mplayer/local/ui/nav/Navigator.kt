@@ -10,6 +10,7 @@ sealed interface Route {
     data object Library : Route
     data object NowPlaying : Route
     data object QueueEditor : Route
+    data object Settings : Route
     data class PlaylistDetail(val playlistId: Long) : Route
 }
 

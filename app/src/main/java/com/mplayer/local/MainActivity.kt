@@ -20,6 +20,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.mplayer.local.lyrics.LyricsResolver
 import com.mplayer.local.lyrics.OnlineLyrics
 import com.mplayer.local.playback.PlaybackController
+import com.mplayer.local.data.source.HttpUrlTransport
 import com.mplayer.local.ui.components.MiniPlayerBar
 import com.mplayer.local.ui.library.LibraryScreen
 import com.mplayer.local.ui.nav.Navigator
@@ -28,6 +29,8 @@ import com.mplayer.local.ui.nowplaying.NowPlayingScreen
 import com.mplayer.local.ui.playlist.PlaylistDetailScreen
 import com.mplayer.local.ui.playlist.PlaylistsViewModel
 import com.mplayer.local.ui.queue.QueueScreen
+import com.mplayer.local.ui.settings.SettingsScreen
+import com.mplayer.local.ui.settings.SettingsViewModel
 import com.mplayer.local.ui.theme.MplayerTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -68,6 +71,20 @@ class MainActivity : ComponentActivity() {
                 })
                 val playlists by playlistsModel.playlists.collectAsStateWithLifecycle(initialValue = emptyList())
 
+                // 设置页 VM(M3 Task 7):音源配置读写 + 测试连接;配置保存后失效在线直链缓存
+                val settingsModel: SettingsViewModel = viewModel(initializer = {
+                    val appContext = applicationContext
+                    SettingsViewModel(
+                        store = ServiceLocator.sourceConfigStore(appContext),
+                        manager = ServiceLocator.sourceManager(appContext),
+                        transport = HttpUrlTransport(),
+                        onConfigChanged = {
+                            // appContext 已在闭包外解析为局部值,闭包只捕获 Application 上下文
+                            ServiceLocator.onlineUriResolver(appContext).clearCache()
+                        },
+                    )
+                })
+
                 // 歌词解析器(F3):lrc 生产端 = 同名.lrc / 同标题.lrc,文件 I/O 切 IO 线程
                 val lyricsResolver = remember {
                     LyricsResolver { dataPath, titleHint ->
@@ -107,6 +124,7 @@ class MainActivity : ComponentActivity() {
                             onPlayTrack = { tracks, index -> controller.playTracks(tracks, index) },
                             onOpenPlaylist = { navigator.open(Route.PlaylistDetail(it)) },
                             playlistsModel = playlistsModel,
+                            onOpenSettings = { navigator.open(Route.Settings) },
                         )
 
                         Route.NowPlaying -> NowPlayingScreen(
@@ -122,6 +140,11 @@ class MainActivity : ComponentActivity() {
                         Route.QueueEditor -> QueueScreen(
                             controller = controller,
                             onBack = { navigator.back() },
+                        )
+
+                        Route.Settings -> SettingsScreen(
+                            onBack = { navigator.back() },
+                            model = settingsModel,
                         )
 
                         is Route.PlaylistDetail -> PlaylistDetailScreen(

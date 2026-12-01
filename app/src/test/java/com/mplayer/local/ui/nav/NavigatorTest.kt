@@ -50,4 +50,24 @@ class NavigatorTest {
         assertEquals(Route.Library, nav.current.first())
         assertFalse(nav.back())
     }
+
+    @Test
+    fun open_settings_pushes_and_back_pops() = runTest {
+        val nav = Navigator()
+        nav.open(Route.Settings)
+        assertEquals(Route.Settings, nav.current.first())
+        assertTrue(nav.canGoBack)
+        assertTrue(nav.back())
+        assertEquals(Route.Library, nav.current.first())
+    }
+
+    @Test
+    fun repeated_open_settings_does_not_stack() = runTest {
+        val nav = Navigator()
+        nav.open(Route.Settings)
+        nav.open(Route.Settings)
+        assertTrue(nav.back())
+        assertEquals(Route.Library, nav.current.first())
+        assertFalse(nav.back())
+    }
 }

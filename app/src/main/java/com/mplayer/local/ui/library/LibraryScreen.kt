@@ -94,6 +94,7 @@ fun LibraryScreen(
     onPlayTrack: (List<TrackEntity>, Int) -> Unit = { _, _ -> },
     onOpenPlaylist: (Long) -> Unit = {},
     playlistsModel: PlaylistsViewModel? = null,
+    onOpenSettings: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val model: LibraryViewModel = viewModel(initializer = {
@@ -163,6 +164,13 @@ fun LibraryScreen(
                     style = MplayerType.screenTitle.copy(fontSize = 22.sp),
                     color = c.ink,
                     onClick = model::openSearch,
+                )
+                // 设置入口:22sp 字形 + 48dp 热区,顶栏最右(M3 Task 7;Tab 行不占位)
+                TapText(
+                    text = "⚙",
+                    style = MplayerType.screenTitle.copy(fontSize = 22.sp),
+                    color = c.ink,
+                    onClick = onOpenSettings,
                 )
             }
             HorizontalRule()
