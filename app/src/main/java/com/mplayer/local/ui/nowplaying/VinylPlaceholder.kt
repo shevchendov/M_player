@@ -35,8 +35,8 @@ import kotlin.math.min
  *    为唯一非对称元素:它是整个画面里唯一会因旋转改变位置的东西,也是转速可感知的唯一理由。
  * 2. **马达惯性**:启动匀加速(0 → ω_max,300ms)、停止匀减速(ω → 0,300ms)后帧循环
  *    **退出**(零空转帧)—— 线性速度斜坡 = 平滑的马达起转/滑行,不是生硬的启停。
- * 3. **屏校转速**:ω_max = 360°/9s(40°/s)。真实 33⅓ 转即 18s/圈,实机观感「死板」,
- *    按屏幕动画习惯加倍。
+ * 3. **物理正确转速**:ω_max = 360°/18s(20°/s)= 真实 33⅓ RPM。低速下盘面依旧可感,
+ *    靠的正是转动锚(PIN 1 的墨点)—— 对称部分转不转都一样,锚点在低速下仍清晰 betray 转动。
  *
  * **实现**:帧循环逐帧积分角度(`withFrameNanos`,dt 取帧间纳秒差,首帧/零 dt 跳过积分、
  * 大 dt 截断防后台回前台跳帧),不用 `rememberInfiniteTransition` —— 它不能暂停/冻结,
@@ -127,7 +127,7 @@ fun VinylPlaceholder(isPlaying: Boolean, modifier: Modifier = Modifier) {
     }
 }
 
-private const val MAX_ANGULAR_VELOCITY_DPS = 360f / 9f // PIN 3:9s/圈 = 40°/s
+private const val MAX_ANGULAR_VELOCITY_DPS = 360f / 18f // PIN 3:18s/圈 = 真 33⅓ RPM(用户实测回调)
 
 /** 加速度 = ω_max / 300ms:启动/滑行恰 300ms 到达目标速度(PIN 2 线性斜坡)。 */
 private const val MOTOR_ACCELERATION_DPS2 = MAX_ANGULAR_VELOCITY_DPS / 0.3f
