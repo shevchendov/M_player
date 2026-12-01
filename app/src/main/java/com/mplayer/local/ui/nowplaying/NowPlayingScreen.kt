@@ -1,12 +1,16 @@
 package com.mplayer.local.ui.nowplaying
 
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
@@ -25,6 +29,11 @@ import com.mplayer.local.lyrics.LyricsResolver
 import com.mplayer.local.data.source.OnlineTrackId
 import com.mplayer.local.playback.PlaybackController
 import com.mplayer.local.playback.PlaybackUiState
+import com.mplayer.local.ui.components.MinTouchSize
+import com.mplayer.local.ui.components.NextIcon
+import com.mplayer.local.ui.components.PauseIcon
+import com.mplayer.local.ui.components.PlayIcon
+import com.mplayer.local.ui.components.PrevIcon
 import com.mplayer.local.ui.components.TapText
 import com.mplayer.local.ui.components.formatTime
 import com.mplayer.local.ui.components.progressFraction
@@ -34,7 +43,9 @@ import kotlinx.coroutines.delay
 
 /**
  * 播放页(设计 §6 草图②,无频谱):
- * ← 返回;大字标题 + 艺术家;歌词区;线条 seek;⏮ ⏸/▶ ⏭ 纯文字字形。
+ * ← 返回;大字标题 + 艺术家;歌词区;线条 seek;传输键(上一曲/播放暂停/下一曲)
+ * 为纯矢量图形(GlyphIcons.kt)—— 原 ⏮ ⏸/▶ ⏭ 文字字形在真机上被系统 emoji 字体
+ * 劫持成彩色图形(⏸ 加 \uFE0E 也无效),故改 Canvas 绘制保住黑白极简风格。
  * 播放中每 500ms 轮询刷新进度;换曲/内嵌歌词变化 → 重新解析歌词。
  */
 @Composable
@@ -179,36 +190,51 @@ fun NowPlayingScreen(
                 )
             }
 
-            // 控制:⏮ ⏸/▶ ⏭(纯文字字形;48dp 热区 + 16dp 间距 ≥ 8dp 规范)
+            // 控制:纯矢量图形按钮(⏮ ⏸ ▶ ⏭ 字形会被系统 emoji 字体劫持成彩色,
+            // 见 GlyphIcons.kt;48dp 热区 + 16dp 间距,图标 28dp 居中,视觉间隙 ≥ 8dp 规范)
             Row(
                 Modifier.fillMaxWidth().padding(top = 16.dp),
                 horizontalArrangement = Arrangement.Center,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                TapText(
-                    text = "⏮",
-                    style = MplayerType.screenTitle,
-                    color = c.ink,
+                TransportButton(
                     onClick = { controller.previous() },
                     modifier = Modifier.padding(end = 16.dp),
-                    indication = null,
-                )
-                TapText(
-                    text = if (state.isPlaying) "⏸" else "▶",
-                    style = MplayerType.screenTitle,
-                    color = c.ink,
+                ) {
+                    PrevIcon(color = c.ink, size = 28.dp)
+                }
+                TransportButton(
                     onClick = { controller.togglePlayPause() },
                     modifier = Modifier.padding(end = 16.dp),
-                    indication = null,
-                )
-                TapText(
-                    text = "⏭",
-                    style = MplayerType.screenTitle,
-                    color = c.ink,
-                    onClick = { controller.next() },
-                    indication = null,
-                )
+                ) {
+                    if (state.isPlaying) PauseIcon(color = c.ink, size = 28.dp)
+                    else PlayIcon(color = c.ink, size = 28.dp)
+                }
+                TransportButton(onClick = { controller.next() }) {
+                    NextIcon(color = c.ink, size = 28.dp)
+                }
             }
         }
+    }
+}
+
+/** 播放页传输键:48dp 方形热区的矢量图标按钮(无水波纹,风格沿用原 TapText indication=null)。 */
+@Composable
+private fun TransportButton(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    icon: @Composable () -> Unit,
+) {
+    Box(
+        modifier = modifier
+            .size(MinTouchSize)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onClick,
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        icon()
     }
 }

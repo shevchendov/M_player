@@ -1,0 +1,173 @@
+package com.mplayer.local.ui.components
+
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.layout.size
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.unit.Dp
+import com.mplayer.local.ui.theme.MplayerTheme
+import kotlin.math.min
+
+/**
+ * 播放/下载图形按钮的纯矢量绘制版(fix round 4,方案 A):
+ * ⏮ ⏸ ▶ ⏭ ⬇ 这批码点属 Unicode emoji 呈现类(Emoji_Presentation=Yes),
+ * 真机(HyperOS/Android 15)上会被系统 emoji 字体劫持渲染成彩色图形 ——
+ * ⏸(U+23F8)即使追加 \uFE0E 文本变体选择符仍变橙色圆角方块,字符层面无法修复,
+ * 与黑白极简风格冲突。故改用 Compose Canvas 直接画 Path:
+ * 无图片/无 vector-xml 资源、零第三方依赖、直角硬边无底色,贴合等宽/线条美学。
+ * 颜色统一跟随 [MplayerTheme.colors.ink],深浅色主题自动反转(浅色黑、深色白)。
+ *
+ * size 传 [Dp.Unspecified](默认)时按调用方 modifier/父约束定尺寸;
+ * 各调用点自定大小以对齐原字形视觉:播放页传输键 ~28dp、迷你条 ~22dp、下载 ~16dp。
+ */
+
+/** 共用外壳:容器内按比例绘制;onDraw 以 (w, h) 归一化坐标(画布实际像素)为基准。 */
+@Composable
+private fun GlyphCanvas(
+    color: Color,
+    size: Dp,
+    modifier: Modifier,
+    onDraw: DrawScope.(w: Float, h: Float) -> Unit,
+) {
+    // size 显式给定则套在调用方 modifier 之外;Unspecified 时交由父约束决定(无约束则不占位)
+    val sized = if (size != Dp.Unspecified) modifier.size(size) else modifier
+    Canvas(modifier = sized) { onDraw(this.size.width, this.size.height) }
+}
+
+/** 播放键:右指实心三角 ▶。 */
+@Composable
+fun PlayIcon(
+    color: Color = MplayerTheme.colors.ink,
+    size: Dp = Dp.Unspecified,
+    modifier: Modifier = Modifier,
+) {
+    GlyphCanvas(color, size, modifier) { w, h ->
+        val triangle = Path().apply {
+            moveTo(w * 0.20f, h * 0.10f)
+            lineTo(w * 0.90f, h * 0.50f)
+            lineTo(w * 0.20f, h * 0.90f)
+            close()
+        }
+        drawPath(triangle, color)
+    }
+}
+
+/** 暂停键:两根实心竖条 ⏸。 */
+@Composable
+fun PauseIcon(
+    color: Color = MplayerTheme.colors.ink,
+    size: Dp = Dp.Unspecified,
+    modifier: Modifier = Modifier,
+) {
+    GlyphCanvas(color, size, modifier) { w, h ->
+        drawRect(
+            color,
+            topLeft = Offset(w * 0.14f, h * 0.10f),
+            size = Size(w * 0.22f, h * 0.80f),
+        )
+        drawRect(
+            color,
+            topLeft = Offset(w * 0.64f, h * 0.10f),
+            size = Size(w * 0.22f, h * 0.80f),
+        )
+    }
+}
+
+/** 上一曲键:左竖条 + 两个左指三角(下一曲的镜像,原 ⏮ 字形 emoji 劫持风险)。 */
+@Composable
+fun PrevIcon(
+    color: Color = MplayerTheme.colors.ink,
+    size: Dp = Dp.Unspecified,
+    modifier: Modifier = Modifier,
+) {
+    GlyphCanvas(color, size, modifier) { w, h ->
+        drawRect(
+            color,
+            topLeft = Offset(w * 0.06f, h * 0.14f),
+            size = Size(w * 0.10f, h * 0.72f),
+        )
+        val near = Path().apply {
+            moveTo(w * 0.54f, h * 0.14f)
+            lineTo(w * 0.22f, h * 0.50f)
+            lineTo(w * 0.54f, h * 0.86f)
+            close()
+        }
+        val far = Path().apply {
+            moveTo(w * 0.94f, h * 0.14f)
+            lineTo(w * 0.62f, h * 0.50f)
+            lineTo(w * 0.94f, h * 0.86f)
+            close()
+        }
+        drawPath(near, color)
+        drawPath(far, color)
+    }
+}
+
+/** 下一曲键:两个右指三角 + 右竖条(原 ⏭ 字形 emoji 劫持风险)。 */
+@Composable
+fun NextIcon(
+    color: Color = MplayerTheme.colors.ink,
+    size: Dp = Dp.Unspecified,
+    modifier: Modifier = Modifier,
+) {
+    GlyphCanvas(color, size, modifier) { w, h ->
+        val near = Path().apply {
+            moveTo(w * 0.06f, h * 0.14f)
+            lineTo(w * 0.38f, h * 0.50f)
+            lineTo(w * 0.06f, h * 0.86f)
+            close()
+        }
+        val far = Path().apply {
+            moveTo(w * 0.46f, h * 0.14f)
+            lineTo(w * 0.78f, h * 0.50f)
+            lineTo(w * 0.46f, h * 0.86f)
+            close()
+        }
+        drawPath(near, color)
+        drawPath(far, color)
+        drawRect(
+            color,
+            topLeft = Offset(w * 0.84f, h * 0.14f),
+            size = Size(w * 0.10f, h * 0.72f),
+        )
+    }
+}
+
+/** 下载键:向下箭头(竖杆 + V 头),线条描边风格,原 ⬇(U+2B07)emoji 劫持风险。 */
+@Composable
+fun DownloadIcon(
+    color: Color = MplayerTheme.colors.ink,
+    size: Dp = Dp.Unspecified,
+    modifier: Modifier = Modifier,
+) {
+    GlyphCanvas(color, size, modifier) { w, h ->
+        val stroke = Stroke(
+            width = min(w, h) * 0.12f,
+            cap = StrokeCap.Butt,
+            join = StrokeJoin.Miter,
+        )
+        // 竖杆
+        drawLine(
+            color,
+            start = Offset(w * 0.50f, h * 0.10f),
+            end = Offset(w * 0.50f, h * 0.68f),
+            strokeWidth = stroke.width,
+            cap = StrokeCap.Butt,
+        )
+        // V 头(不闭合,描边)
+        val head = Path().apply {
+            moveTo(w * 0.16f, h * 0.38f)
+            lineTo(w * 0.50f, h * 0.80f)
+            lineTo(w * 0.84f, h * 0.38f)
+        }
+        drawPath(head, color, style = stroke)
+    }
+}

@@ -196,8 +196,9 @@ fun LibraryScreen(
                     onClick = model::openSearch,
                 )
                 // 设置入口:22sp 字形 + 48dp 热区,顶栏最右(M3 Task 7;Tab 行不占位)
+                // 齿轮 U+2699 存在 emoji 呈现变体,追加 \uFE0E 强制文本样式(真机 emoji 劫持风险,双保险)
                 TapText(
-                    text = "⚙",
+                    text = "⚙\uFE0E",
                     style = MplayerType.screenTitle.copy(fontSize = 22.sp),
                     color = c.ink,
                     onClick = onOpenSettings,

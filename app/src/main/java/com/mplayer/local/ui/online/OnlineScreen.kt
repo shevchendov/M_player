@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -28,6 +29,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mplayer.local.data.source.SourceEntry
 import com.mplayer.local.data.source.SourceTrack
 import com.mplayer.local.ui.components.BottomListPadding
+import com.mplayer.local.ui.components.DownloadIcon
+import com.mplayer.local.ui.components.MinTouchSize
 import com.mplayer.local.ui.components.TapText
 import com.mplayer.local.ui.theme.HorizontalRule
 import com.mplayer.local.ui.theme.MplayerTheme
@@ -42,7 +45,7 @@ private const val TOAST_DISPLAY_MS = 2000L
  * - 顶栏 = 三源选择条(选中方括号实心,未选中置灰,风格同设置页档位切换);
  * - 选中源未配置 → 空态「未配置音源 [去设置]」;
  * - 搜索模式(Jamendo/自定义):搜索框(样式对齐 LibraryScreen)+ 结果列表
- *   (TrackRow 风格纯文字行,行尾 ⬇ 仅 canDownload 源显示,canLoadMore 时列表尾「加载更多」);
+ *   (TrackRow 风格纯文字行,行尾下载键为纯矢量图标仅 canDownload 源显示,canLoadMore 时列表尾「加载更多」);
  * - 浏览模式(WebDAV):当前路径标题 +「↑」上级 + 条目列表(目录行尾「/」,文件点按播放);
  * - toast 非空时显示一行提示,出现 2 秒后自动调 [OnlineViewModel.consumeToast] 清除
  *   (LaunchedEffect + delay,单次提示不常驻)。
@@ -268,7 +271,7 @@ private fun BrowsePane(state: OnlineUiState, model: OnlineViewModel) {
     }
 }
 
-/** 在线曲目行(TrackRow 风格纯文字):序号 + 标题/艺术家,行尾 ⬇ 仅 canDownload 源显示。 */
+/** 在线曲目行(TrackRow 风格纯文字):序号 + 标题/艺术家,行尾下载键为矢量图标仅 canDownload 源显示。 */
 @Composable
 private fun OnlineTrackRow(
     index: Int,
@@ -296,17 +299,20 @@ private fun OnlineTrackRow(
             Text(track.artist ?: "—", style = MplayerType.trackMeta, color = c.inkDim, maxLines = 1)
         }
         if (canDownload) {
-            TapText(
-                text = "⬇",
-                style = MplayerType.sectionTab,
-                color = c.ink,
-                onClick = onDownload,
-            )
+            // 下载键:纯矢量图标(⬇ 字形有 emoji 劫持风险,见 GlyphIcons.kt)+ 48dp 热区
+            Box(
+                modifier = Modifier
+                    .size(MinTouchSize)
+                    .clickable(onClick = onDownload),
+                contentAlignment = Alignment.Center,
+            ) {
+                DownloadIcon(color = c.ink, size = 16.dp)
+            }
         }
     }
 }
 
-/** 目录/文件条目行:目录行尾「/」整行下钻;文件点按播放,行尾 ⬇ 下载。 */
+/** 目录/文件条目行:目录行尾「/」整行下钻;文件点按播放,行尾下载键(矢量图标)。 */
 @Composable
 private fun OnlineEntryRow(
     entry: SourceEntry,
@@ -330,12 +336,15 @@ private fun OnlineEntryRow(
             modifier = Modifier.weight(1f),
         )
         if (!entry.isDirectory && canDownload) {
-            TapText(
-                text = "⬇",
-                style = MplayerType.sectionTab,
-                color = c.ink,
-                onClick = onDownload,
-            )
+            // 下载键:纯矢量图标(⬇ 字形有 emoji 劫持风险,见 GlyphIcons.kt)+ 48dp 热区
+            Box(
+                modifier = Modifier
+                    .size(MinTouchSize)
+                    .clickable(onClick = onDownload),
+                contentAlignment = Alignment.Center,
+            ) {
+                DownloadIcon(color = c.ink, size = 16.dp)
+            }
         }
     }
 }

@@ -2,24 +2,22 @@ package com.mplayer.local.ui.components
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.mplayer.local.ui.theme.HorizontalRule
 import com.mplayer.local.ui.theme.MplayerTheme
 import com.mplayer.local.ui.theme.MplayerType
-
-private val playGlyph = "▶\uFE0E"
-private val pauseGlyph = "⏸\uFE0E"
 
 /** 迷你播放条高度(56→64dp:移动端拇指易点,业界迷你条 56~72dp 区间)。 */
 val MiniPlayerBarHeight = 64.dp
@@ -55,13 +53,17 @@ fun MiniPlayerBar(
                 Text(title, style = MplayerType.trackTitle, color = c.ink, maxLines = 1)
                 Text(artist ?: "—", style = MplayerType.trackMeta, color = c.inkDim, maxLines = 1)
             }
-            // 控制键:20sp 字形 + 48dp 热区(真机反馈:太小难点;整条 clickable 不受嵌套影响)
-            TapText(
-                text = if (isPlaying) pauseGlyph else playGlyph,
-                style = MplayerType.screenTitle.copy(fontSize = 20.sp),
-                color = c.ink,
-                onClick = onTogglePlayPause,
-            )
+            // 控制键:纯矢量图形(▶/⏸ 字形会被系统 emoji 字体劫持成彩色,见 GlyphIcons.kt)
+            // + 48dp 热区(真机反馈:太小难点;整条 clickable 不受嵌套影响)
+            Box(
+                modifier = Modifier
+                    .size(MinTouchSize)
+                    .clickable(onClick = onTogglePlayPause),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (isPlaying) PauseIcon(color = c.ink, size = 22.dp)
+                else PlayIcon(color = c.ink, size = 22.dp)
+            }
         }
         HorizontalRule()
     }
