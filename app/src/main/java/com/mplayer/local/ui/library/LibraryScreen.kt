@@ -65,9 +65,9 @@ private fun notificationPermission(): String? =
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) Manifest.permission.POST_NOTIFICATIONS else null
 
 /**
- * M3-2:API 26~29 上系统 DownloadManager 把下载落到公共 Music 目录时,DownloadProvider
- * 强制校验**调用方** WRITE_EXTERNAL_STORAGE。与 READ 同组:首次授权一次弹窗覆盖,已授权组
- * 则静默补授;结果不门控曲库(下载失败自收敛为 FAILED)。
+ * M3-2 遗留:公共 Music 目录的 File API 写入(API <= 28 分支,引擎重做后 <29 落盘仍走此路径)
+ * 需要 WRITE_EXTERNAL_STORAGE。与 READ 同组:首次授权一次弹窗覆盖,已授权组则静默补授;
+ * 结果不门控曲库(下载失败自收敛为 FAILED)。API >= 29 走 MediaStore 插入,无需该权限。
  */
 private fun downloadWritePermission(): String? =
     if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.Q) Manifest.permission.WRITE_EXTERNAL_STORAGE else null
@@ -122,17 +122,17 @@ fun LibraryScreen(
             },
         )
     })
-    // 在线 Tab VM(M3 Task 8):manager/download/progress/已下载登记/取消/删除走 ServiceLocator,播放入队经 onPlaySource
+    // 在线 Tab VM(M3 Round A):manager/download/快照/已下载登记/暂停/断点恢复/删除走 ServiceLocator,播放入队经 onPlaySource
     val onlineModel: OnlineViewModel = viewModel(initializer = {
         val appContext = context.applicationContext
         OnlineViewModel(
             manager = ServiceLocator.sourceManager(appContext),
             playSource = onPlaySource,
             download = { track, key -> ServiceLocator.trackDownloader(appContext).download(track, key) },
-            progress = { ServiceLocator.trackDownloader(appContext).progressSnapshot() },
+            snapshot = { ServiceLocator.trackDownloader(appContext).snapshot() },
             downloadedKeys = { ServiceLocator.trackDownloader(appContext).downloadedKeys() },
-            reconcileDownloads = { ServiceLocator.trackDownloader(appContext).reconcilePending() },
-            cancelDownload = { key -> ServiceLocator.trackDownloader(appContext).cancel(key) },
+            restoreInterrupted = { ServiceLocator.trackDownloader(appContext).restoreInterrupted() },
+            pauseDownload = { key -> ServiceLocator.trackDownloader(appContext).pause(key) },
             deleteDownloaded = { key -> ServiceLocator.trackDownloader(appContext).deleteDownloaded(key) },
         )
     })

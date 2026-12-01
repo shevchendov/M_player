@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -32,6 +33,8 @@ import com.mplayer.local.ui.components.BottomListPadding
 import com.mplayer.local.ui.components.CheckIcon
 import com.mplayer.local.ui.components.DownloadIcon
 import com.mplayer.local.ui.components.MinTouchSize
+import com.mplayer.local.ui.components.PauseIcon
+import com.mplayer.local.ui.components.PlayIcon
 import com.mplayer.local.ui.components.TapText
 import com.mplayer.local.ui.theme.HorizontalRule
 import com.mplayer.local.ui.theme.MplayerTheme
@@ -47,11 +50,11 @@ private const val TOAST_DISPLAY_MS = 2000L
  * - 选中源未配置 → 空态「未配置音源 [去设置]」;
  * - 搜索模式(Jamendo/自定义):搜索框(样式对齐 LibraryScreen)+ 结果列表
  *   (TrackRow 风格纯文字行,canLoadMore 时列表尾「加载更多」);
- * - 行尾三态(仅 canDownload 源,优先级 下载中 > 已下载 > 默认):
- *   ⬇ 未下载(可点下载)→ 百分比 下载中(可点,双击确认取消下载)→
- *   ✓ 已下载(可点,双击确认删除文件;弱化灰,持久登记表);
+ * - 行尾多态(仅 canDownload 源,优先级 下载中 > 暂停 > 已下载 > 默认):
+ *   ⬇ 未下载(可点下载,失败/暂停重下同键自动续传)→ 百分比+⏸ 下载中(点按即暂停)→
+ *   ▶+冻结百分比 暂停(点按断点续传)→ ✓ 已下载(可点,双击确认删除文件;弱化灰,持久登记表);
  * - 浏览模式(WebDAV):当前路径标题 +「↑」上级 + 条目列表(目录行尾「/」,文件点按播放);
- * - 进度轮询:在线页前台每秒经 [OnlineViewModel.refreshProgress] 拉一次系统下载器快照,
+ * - 进度轮询:在线页前台每秒经 [OnlineViewModel.refreshProgress] 拉一次 App 内下载器快照,
  *   离开本组合即自动取消(VM 与下载器仍持有真相,重新进入自动接管);
  * - toast 非空时显示一行提示,出现 2 秒后自动调 [OnlineViewModel.consumeToast] 清除
  *   (LaunchedEffect + delay,单次提示不常驻)。
@@ -202,11 +205,12 @@ private fun SearchPane(state: OnlineUiState, model: OnlineViewModel) {
                         index = i,
                         track = track,
                         canDownload = model.selectedCanDownload,
-                        progressPercent = state.downloadProgress[key],
+                        item = state.downloadItems[key],
                         downloaded = key in state.downloadedKeys,
                         onClick = { model.playAt(i) },
                         onDownload = { model.downloadAt(i) },
-                        onCancelTap = { model.cancelTap(key) },
+                        onPauseTap = { model.pauseTap(key) },
+                        onResumeTap = { model.resumeTap(i) },
                         onDownloadedTap = { model.downloadedTap(key) },
                     )
                     HorizontalRule()
@@ -280,11 +284,12 @@ private fun BrowsePane(state: OnlineUiState, model: OnlineViewModel) {
                     OnlineEntryRow(
                         entry = entry,
                         canDownload = model.selectedCanDownload,
-                        progressPercent = state.downloadProgress[entry.path],
+                        item = state.downloadItems[entry.path],
                         downloaded = entry.path in state.downloadedKeys,
                         onClick = { model.openEntry(entry) },
                         onDownload = { model.downloadAt(i) },
-                        onCancelTap = { model.cancelTap(entry.path) },
+                        onPauseTap = { model.pauseTap(entry.path) },
+                        onResumeTap = { model.resumeTap(i) },
                         onDownloadedTap = { model.downloadedTap(entry.path) },
                     )
                     HorizontalRule()
@@ -295,12 +300,12 @@ private fun BrowsePane(state: OnlineUiState, model: OnlineViewModel) {
 }
 
 /**
- * 在线曲目行(TrackRow 风格纯文字):序号 + 标题/艺术家。行尾三态(优先级 下载中 > 已下载 > 默认):
- * - [progressPercent] 非空 = 下载中:48dp 热区为等宽百分比文本,**可点击取消**
- *   (双击确认,见 [OnlineViewModel.cancelTap] —— 第一击武装,3 秒内第二击执行);
- * - 否则 [downloaded] = 已下载:48dp 盒子居中 [CheckIcon](弱化灰,**可点击删除**,
+ * 在线曲目行(TrackRow 风格纯文字):序号 + 标题/艺术家。行尾多态(优先级 下载中 > 暂停 > 已下载):
+ * - [item] 非空且未暂停 = 下载中:48dp 热区内「百分比 + ⏸」,**点按即暂停**(直按,无双击确认);
+ * - [item] 非空且暂停 = 暂停:48dp 热区内「▶ + 冻结百分比」,**点按断点续传**;
+ * - [item] 为空且 [downloaded] = 已下载:48dp 盒子居中 [CheckIcon](弱化灰,**可点击删除**,
  *   双击确认,见 [OnlineViewModel.downloadedTap];登记表持久);
- * - 否则默认:⬇ 下载键(纯矢量图标)仅 canDownload 源显示。
+ * - 否则默认:⬇ 下载键(纯矢量图标)仅 canDownload 源显示(失败/暂停回退后,再点即断点续传)。
  * 固定 48dp 盒子保持行高稳定(标题列 weight(1f) 吸收宽度,无位移)。
  */
 @Composable
@@ -308,11 +313,12 @@ private fun OnlineTrackRow(
     index: Int,
     track: SourceTrack,
     canDownload: Boolean,
-    progressPercent: Int?,
+    item: DownloadUi?,
     downloaded: Boolean,
     onClick: () -> Unit,
     onDownload: () -> Unit,
-    onCancelTap: () -> Unit,
+    onPauseTap: () -> Unit,
+    onResumeTap: () -> Unit,
     onDownloadedTap: () -> Unit,
 ) {
     val c = MplayerTheme.colors
@@ -335,19 +341,43 @@ private fun OnlineTrackRow(
         }
         if (canDownload) {
             when {
-                progressPercent != null -> {
-                    // 下载中:等宽百分比,可点击取消(双击确认);48dp 盒子尺寸不变,行高/热区稳定
+                item != null && !item.paused -> {
+                    // 下载中:百分比 + ⏸,点按即暂停(直按);48dp 盒子尺寸不变,行高/热区稳定
                     Box(
                         modifier = Modifier
                             .size(MinTouchSize)
-                            .clickable(onClick = onCancelTap),
+                            .clickable(onClick = onPauseTap),
                         contentAlignment = Alignment.Center,
                     ) {
-                        Text(
-                            text = "$progressPercent%",
-                            style = MplayerType.trackMeta,
-                            color = c.ink,
-                        )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = "${item.percent}%",
+                                style = MplayerType.trackMeta,
+                                color = c.ink,
+                            )
+                            Spacer(Modifier.width(3.dp))
+                            PauseIcon(color = c.ink, size = 14.dp)
+                        }
+                    }
+                }
+
+                item != null -> {
+                    // 暂停:▶ + 冻结百分比,点按断点续传(续传中途可再点 ⏸ 再暂停)
+                    Box(
+                        modifier = Modifier
+                            .size(MinTouchSize)
+                            .clickable(onClick = onResumeTap),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            PlayIcon(color = c.ink, size = 14.dp)
+                            Spacer(Modifier.width(3.dp))
+                            Text(
+                                text = "${item.percent}%",
+                                style = MplayerType.trackMeta,
+                                color = c.ink,
+                            )
+                        }
                     }
                 }
 
@@ -380,19 +410,20 @@ private fun OnlineTrackRow(
 }
 
 /**
- * 目录/文件条目行:目录行尾「/」整行下钻;文件点按播放。行尾三态语义同 [OnlineTrackRow]:
- * [progressPercent] 非空 = 下载中(百分比、可点击取消),[downloaded] = 已下载(✓ 弱化灰、
- * 可点击删除),否则默认 ⬇ 下载键。
+ * 目录/文件条目行:目录行尾「/」整行下钻;文件点按播放。行尾多态语义同 [OnlineTrackRow]:
+ * [item] 非空 = 下载中(百分比+⏸,点按暂停)或暂停(▶+冻结百分比,点按续传),
+ * 否则 [downloaded] = 已下载(✓ 弱化灰、可点击删除),否则默认 ⬇ 下载键。
  */
 @Composable
 private fun OnlineEntryRow(
     entry: SourceEntry,
     canDownload: Boolean,
-    progressPercent: Int?,
+    item: DownloadUi?,
     downloaded: Boolean,
     onClick: () -> Unit,
     onDownload: () -> Unit,
-    onCancelTap: () -> Unit,
+    onPauseTap: () -> Unit,
+    onResumeTap: () -> Unit,
     onDownloadedTap: () -> Unit,
 ) {
     val c = MplayerTheme.colors
@@ -412,19 +443,43 @@ private fun OnlineEntryRow(
         )
         if (!entry.isDirectory && canDownload) {
             when {
-                progressPercent != null -> {
-                    // 下载中:等宽百分比,可点击取消(双击确认);48dp 盒子尺寸不变,行高/热区稳定
+                item != null && !item.paused -> {
+                    // 下载中:百分比 + ⏸,点按即暂停(直按);48dp 盒子尺寸不变,行高/热区稳定
                     Box(
                         modifier = Modifier
                             .size(MinTouchSize)
-                            .clickable(onClick = onCancelTap),
+                            .clickable(onClick = onPauseTap),
                         contentAlignment = Alignment.Center,
                     ) {
-                        Text(
-                            text = "$progressPercent%",
-                            style = MplayerType.trackMeta,
-                            color = c.ink,
-                        )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = "${item.percent}%",
+                                style = MplayerType.trackMeta,
+                                color = c.ink,
+                            )
+                            Spacer(Modifier.width(3.dp))
+                            PauseIcon(color = c.ink, size = 14.dp)
+                        }
+                    }
+                }
+
+                item != null -> {
+                    // 暂停:▶ + 冻结百分比,点按断点续传
+                    Box(
+                        modifier = Modifier
+                            .size(MinTouchSize)
+                            .clickable(onClick = onResumeTap),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            PlayIcon(color = c.ink, size = 14.dp)
+                            Spacer(Modifier.width(3.dp))
+                            Text(
+                                text = "${item.percent}%",
+                                style = MplayerType.trackMeta,
+                                color = c.ink,
+                            )
+                        }
                     }
                 }
 

@@ -1,134 +1,163 @@
 package com.mplayer.local.data.download
 
-import android.app.DownloadManager
-import android.content.BroadcastReceiver
 import android.content.ContentUris
+import android.content.ContentValues
 import android.content.Context
-import android.content.Intent
-import android.content.IntentFilter
 import android.media.MediaScannerConnection
 import android.net.Uri
+import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
-import androidx.core.content.ContextCompat
+import android.webkit.MimeTypeMap
 import com.mplayer.local.data.source.SourceManager
 import com.mplayer.local.data.source.SourceTrack
 import java.io.File
+import java.io.FileOutputStream
+import java.io.InputStream
 import java.net.URLDecoder
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.launch
 
 /**
- * 在线曲目下载器(M3 Task 6):复用系统 DownloadManager 把在线曲目下载到**公共音乐目录**
- * Music/M_PLAYER(setDestinationInExternalPublicDir,由系统下载进程写入;M3-2 修复:此前落在
- * Android/data/<pkg>/files/Music/M_PLAYER,该应用专属目录被 MediaScanner 排除,下载曲永远
- * 进不了曲库)。注意 API 26~29 上 DownloadProvider 校验**调用方** WRITE_EXTERNAL_STORAGE
- * (manifest 已声明,乐库首启与 READ 同组一并申请);下载完成后经 MediaScanner 扫描进入
- * MediaStore,曲库下次刷新自然可见。公共目录同名文件已存在时 DownloadManager 自动重命名,
- * 无需处理。
+ * 单键下载阶段(状态机):QUEUED 排队 → DOWNLOADING 下载中 → PAUSED 暂停(断点保留)
+ * | COMPLETED 完成 | FAILED 失败(断点保留,⬇ 再点自动续传)。终态由 [TrackDownloader.snapshot]
+ * 恰好回报一次后移出活动表。
+ */
+enum class Phase { QUEUED, DOWNLOADING, PAUSED, COMPLETED, FAILED }
+
+/**
+ * 单键下载状态快照([TrackDownloader.snapshot] 的返回元素):
+ * [DownloadState.bytesTotal] <= 0 = 总量未知(VM 守卫报 0%,除零不可能发生)。
+ */
+data class DownloadState(val phase: Phase, val bytesSoFar: Long, val bytesTotal: Long)
+
+/**
+ * 在线曲目下载器(M3 Round A 引擎重做):App 内下载引擎(HttpURLConnection + Range 断点续传),
+ * 取代系统 DownloadManager —— 系统下载器没有暂停 API,无法满足「下载中点 ⏸ 暂停、暂停行点 ▶
+ * 断点续传」的用户习惯;App 内引擎还能把进度/暂停态完全收进应用,进程死亡 = 下载中断但断点
+ * 保留(filesDir/partial),重启后行尾显示 ▶,点按才续传(不自动跑流量)。
+ *
+ * 作用域与队列:[scope] 为**进程级**(SupervisorJob + IO),下载不随 VM/Activity 销毁而停,
+ * 只有进程死亡才中断;[queue] 串行 —— 恰有一个活跃下载,后来的排队。
+ *
+ * 单写者模型:每键状态([states])的唯一写者是该下载自己的 worker 协程;VM 经
+ * [download]/[pause]/[cancel]/[deleteDownloaded] 只提交**意图**(置 @Volatile 标志/强断连接),
+ * 绝不直改下载状态 —— 暂停/取消同时 close 活动连接(评审 A2),阻塞中的 read 立刻退出,
+ * worker 在每轮迭代与异常分诊两处收敛意图。
+ *
+ * 断点正确性(评审 A1):206 = 服务器续传命中,从断点偏移**追加**;200 = 服务器忽略 Range,
+ * 半截文件作废**全量重下**(续拼必损坏);Content-Length 校验,短读 = FAILED(断点保留可重试),
+ * 恰好读满 = COMPLETED。
+ *
+ * 完成落盘(评审 A5,版本分支):API < 29 走 File API 直拷公共 Music/M_PLAYER(≤28 已授
+ * WRITE_EXTERNAL_STORAGE,manifest maxSdkVersion=29 对齐);API >= 29 走 MediaStore 插入
+ * (RELATIVE_PATH = Music/M_PLAYER,分区存储免权限),写后回查 DATA 记录真实路径。
+ * 同名冲突一律**不覆盖**,加数字后缀 -1、-2…(原 DownloadManager 的行为)。
+ * 完成后 MediaScanner 扫描 + [DownloadRegistry.record] 登记 + 清 pending。
  *
  * 结果模型:UI 只看 [Result] —— resolve 抛 [com.mplayer.local.data.source.SourceException]
- * 或任何意外异常归 FAILED(不抛出);resolve 返回 null(平台不允许该曲)归 NOT_ALLOWED 且不 enqueue。
+ * 或任何意外异常归 FAILED(不抛出);resolve 返回 null(平台不允许该曲)归 NOT_ALLOWED 且不入队。
  *
- * 完成接收器:构造期在 app context 上注册一次(RECEIVER_NOT_EXPORTED),生产由 ServiceLocator
- * 单例保证进程内只注册一次。收到 ACTION_DOWNLOAD_COMPLETE 后只处理本类发起的 downloadId,
- * 查到成功任务的本地路径后触发 MediaScanner 扫描;广播与查询异常静默忽略,
- * 完成通知由 DownloadManager 自带(VISIBILITY_VISIBLE_NOTIFY_COMPLETED)。
- *
- * 下载进度(App 内百分比,方案 A):[download] 传 progressKey 时把 downloadId → (进度键, 入队时刻)
- * 记入跟踪表;[progressSnapshot] 由在线页 ticker 每秒调用,查询系统下载器回报百分比给 VM。
- * 终态(成功/失败/任务被清)恰好上报一次后即解除跟踪;真实查询整体 try/catch,
- * 任何 ROM 差异异常都收敛为「查不到」,由宽限期逻辑兜底,单个任务异常不炸整轮轮询。
- *
- * 已下载登记([DownloadRegistry],行尾三态 + 防重复下载):入队即记 pending(key→标题),
- * 完成经广播与快照**两路冗余**登记 key→本地路径(均幂等);进程死亡期间完成的下载由
- * [reconcilePending] 按「标题唯一匹配」对账补录。
- *
- * 取消与删除(行尾三态的双击确认动作,均要求调用方在 IO 线程执行):
- * - [cancel] 反查 downloadId 后系统侧 remove,并**无条件收敛**本地状态
- *   (跟踪表/id 映射/pending 全清,remove 抛异常或反查不到 id 也照清 —— 陈旧百分比行绝不允许不可取消);
- * - [deleteDownloaded] 三级删除阶梯:登记有路径且文件在 → 直删(本应用贡献的文件有写权限);
- *   直删失败 → MediaStore 回退(经媒体库删本应用贡献的行);再失败 → 诚实返回 false
- *   (VM 保留 ✓ 并提示,引导用户走系统文件管理器;不弹系统确认对话框)。
+ * 删除([deleteDownloaded]):三级删除阶梯不变(直删 → MediaStore 回退 → 诚实失败),
+ * 另加:无论走哪级都顺带删除该键的断点文件。
  */
 class TrackDownloader(
     context: Context,
     private val manager: SourceManager,
     private val authHeaderFor: (String) -> String? = { null },
-    /** 已下载登记表(ServiceLocator 单例注入):入队记 pending,完成两路冗余记 key→path。 */
+    /** 已下载登记表(ServiceLocator 单例注入):入队记 pending(带断点路径),完成记 key→path。 */
     private val registry: DownloadRegistry,
-    /** 单任务状态查询注入点(单测用):null = 走真实 DownloadManager 查询(见 [queryStatus])。 */
-    private val queryStatusOrNull: ((Long) -> DownloadStatus?)? = null,
-    /** 成功任务列表注入点(单测用,对账补录):null = 走真实查询(见 [successfulTasks])。 */
-    private val successfulTasksOrNull: (() -> List<Pair<String, String>>)? = null,
-    /** 时钟注入点(单测用):入队宽限期判定取当前时刻。 */
-    private val nowMs: () -> Long = System::currentTimeMillis,
+    /** 传输缝(评审指定):生产 HttpURLConnection,单测注入假体回放响应,不触真网。 */
+    private val transport: DownloadTransport = HttpUrlDownloadTransport(),
+    /** MediaScanner 扫描注入点(单测断言用):null = 走真实扫描。 */
+    private val scanFilesOrNull: ((Array<String>) -> Unit)? = null,
+    /** 作用域注入点(单测用):生产 = 进程级 SupervisorJob + IO,下载仅随进程死亡而中断。 */
+    private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
 ) {
 
     enum class Result { STARTED, NOT_ALLOWED, FAILED }
 
+    /** 单键运行态:唯一写者是该下载的 worker 协程;暂停/取消意图只置 @Volatile 标志(跨线程可见)。 */
+    private class DownloadRun {
+        @Volatile var phase: Phase = Phase.QUEUED
+
+        @Volatile var bytesSoFar: Long = 0
+
+        @Volatile var bytesTotal: Long = 0
+
+        @Volatile var pauseRequested: Boolean = false
+
+        @Volatile var cancelRequested: Boolean = false
+    }
+
+    /** 队列条目:进度键 + 曲目(完成登记/暂停续记 pending 用)+ 已解析直链。 */
+    private data class Spec(val key: String, val track: SourceTrack, val url: String)
+
+    /** 单次传输的终局走向(worker 收敛分支的内部信号)。 */
+    private enum class Outcome { COMPLETED, PAUSED, CANCELLED, FAILED }
+
     /** Task 5 泄漏教训:内部一律持有 applicationContext,不滞留外部传入的 context。 */
     private val appContext: Context = context.applicationContext
 
-    private val downloadManager: DownloadManager =
-        appContext.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+    /** MediaScanner 扫描:生产走真实扫描,单测注入记录。 */
+    private val scanner: (Array<String>) -> Unit =
+        scanFilesOrNull ?: { paths -> MediaScannerConnection.scanFile(appContext, paths, null, null) }
 
-    /** 本类发起过的 downloadId,完成广播先在此过滤,避免误处理未知任务。 */
-    private val enqueuedIds: MutableSet<Long> = ConcurrentHashMap.newKeySet()
+    /** 每键状态机(单写者 = worker;其余只读或置 @Volatile 意图标志)。 */
+    private val states = ConcurrentHashMap<String, DownloadRun>()
 
-    /** 进度跟踪表:downloadId → (进度键, 入队时刻)。仅 [download] 带 progressKey 时记录。 */
-    private val tracked: ConcurrentHashMap<Long, Enqueued> = ConcurrentHashMap()
+    /** 每键活动连接:暂停/取消从外部强断阻塞读的通道(评审 A2);worker 结束时移除。 */
+    private val connections = ConcurrentHashMap<String, DownloadConnection>()
 
-    /**
-     * downloadId → 进度键(仅带 progressKey 的入队记录)。**不随 [progressSnapshot] 解除跟踪**,
-     * 专供完成广播把 id 对账回 key 并写登记表;仅在广播消费成功后移除(进程内存活窗口内的对账用)。
-     */
-    private val keyByDownloadId = ConcurrentHashMap<Long, String>()
+    /** 串行下载队列:恰有一个消费者协程依次处理,后来者排队(设计强制:同时只有一个活跃下载)。 */
+    private val queue = Channel<Spec>(Channel.UNLIMITED)
 
-    /** 进度跟踪条目:[Enqueued.key] = UI 展示/去重键,[Enqueued.enqueuedAtMs] = 入队时刻(宽限期判定)。 */
-    private data class Enqueued(val key: String, val enqueuedAtMs: Long)
-
-    /** 完成广播处理:查成功任务的本地路径 → 已下载登记 + MediaScanner 扫描(核心在 [localPathOf])。 */
-    private val downloadCompleteReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context, intent: Intent) {
-            if (intent.action != DownloadManager.ACTION_DOWNLOAD_COMPLETE) return
-            val id = intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1L)
-            if (id < 0 || id !in enqueuedIds) return
-            val path = localPathOf(id) ?: return
-            // 已下载登记(路 1/2,幂等):凭 id 找回进度键写登记表;keyByDownloadId 不随快照
-            // 解除跟踪,保证完成时(快照可能早已把该任务终态消费掉)此处仍可对账
-            keyByDownloadId.remove(id)?.let { key -> registry.record(key, path) }
-            MediaScannerConnection.scanFile(appContext, arrayOf(path), arrayOf("audio/*"), null)
+    init {
+        // 队列消费者随进程存活;进程死亡 → scope 取消 → 全部在途下载中断,断点文件保留
+        scope.launch {
+            for (spec in queue) process(spec)
         }
     }
 
-    init {
-        // 生产:ServiceLocator 进程级单例 → 构造期注册即进程内一次;app context + NOT_EXPORTED
-        ContextCompat.registerReceiver(
-            appContext,
-            downloadCompleteReceiver,
-            IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE),
-            ContextCompat.RECEIVER_NOT_EXPORTED,
-        )
-    }
+    // ---------- 发起 / 续传 ----------
 
     /**
-     * 发起下载;任何异常收敛为 [Result.FAILED],不向 UI 抛出。
-     * 注意 resolve 含阻塞网络 IO,调用方应放在合适的协程上下文执行。
-     * [progressKey] 非空时记录 downloadId → 进度键映射([progressSnapshot] 据此回报百分比);
-     * 为空(历史调用方默认)则完全不跟踪进度。
+     * 发起下载(调用方在 IO;resolve 含阻塞网络 IO):任何异常收敛为 [Result.FAILED],不向 UI 抛出。
+     * - resolve 返回 null(平台不允许该曲)→ [Result.NOT_ALLOWED],不入队;
+     * - 该键 QUEUED/DOWNLOADING → 幂等去重,直接返回 [Result.STARTED] 不重复入队;
+     * - 该键 PAUSED(断点在)→ **断点续传**:重新解析直链(取新 URL 亦可),worker 从
+     *   partial 长度处带 Range 续传;FAILED(断点在)同理 —— ⬇ 再点即自动续传;
+     * - [progressKey] 为空(历史调用形态)→ 以 `sourceId:trackId` 派生键跟踪(仍可暂停/续传)。
+     *
+     * pending 先于返回落盘(带断点路径):入队后立刻进程死亡也能恢复暂停态。
      */
     suspend fun download(track: SourceTrack, progressKey: String? = null): Result = try {
         val url = manager.resolveDownloadUrlFor(track.sourceId, track.trackId)
             ?: return Result.NOT_ALLOWED
-        val id = enqueueDownload(track, url)
-        enqueuedIds.add(id)
-        if (progressKey != null) {
-            // pending 先于返回落盘:入队后立刻进程死亡也能凭标题对账补录;id→key 供完成广播对账
-            registry.recordPending(progressKey, track.title)
-            tracked[id] = Enqueued(progressKey, nowMs())
-            keyByDownloadId[id] = progressKey
+        val key = progressKey ?: derivedKey(track)
+        // 查重 + 建立运行态必须是原子复合操作(compute 按键加锁):否则同键并发双击
+        // 可能双双通过查重 → 双重入队 → 串行 worker 跑两遍,产生重复文件
+        var duplicate = false
+        states.compute(key) { _, existing ->
+            if (existing != null && (existing.phase == Phase.QUEUED || existing.phase == Phase.DOWNLOADING)) {
+                duplicate = true
+                existing // 在途/排队:幂等去重,保留现运行态
+            } else {
+                (existing ?: DownloadRun()).apply {
+                    pauseRequested = false
+                    cancelRequested = false
+                    phase = Phase.QUEUED
+                }
+            }
         }
+        if (duplicate) return Result.STARTED
+        registry.recordPending(key, track.title, partialFile(key).absolutePath)
+        queue.trySend(Spec(key, track, url))
         Result.STARTED
     } catch (e: CancellationException) {
         throw e
@@ -136,73 +165,81 @@ class TrackDownloader(
         Result.FAILED
     }
 
+    // ---------- 暂停 / 取消 / 快照 / 断点恢复 ----------
+
     /**
-     * 查询下载成功任务的本地文件路径(file:// 转真实路径,content:// 原样透传,见 [localPathOfUri]);
-     * 查不到该任务、任务未成功或查询异常 → null。完成扫描的核心逻辑,可直测。
+     * 暂停下载(幂等意图;QUEUED 也生效 —— worker 入口检查标志,排队任务直接转暂停):
+     * 置 [DownloadRun.pauseRequested] **并强断活动连接** —— 阻塞中的 read 立刻退出,
+     * worker 保存断点转 PAUSED(评审 A2:只置标志不断流,慢网下响应可能滞后 30s 读超时)。
+     * 未知键 no-op,绝不抛出。
      */
-    fun localPathOf(downloadId: Long): String? = try {
-        queryLocalPath(downloadId)
-    } catch (e: Exception) {
-        null
+    fun pause(progressKey: String) {
+        val run = states[progressKey] ?: return
+        run.pauseRequested = true
+        connections[progressKey]?.close()
+    }
+
+    /**
+     * 取消下载(幂等,绝不抛出):从队列除名或停止在途(close 流),**删除断点文件**、
+     * 清 pending、移除状态。在途/排队键交给唯一写者(worker)收敛;非在途键
+     * (暂停/失败/终态未消费/无记录)由本方法直接收敛 —— worker 若因时序竞态已在跑,
+     * cancelRequested 照样置上,其下一轮迭代自行收敛,绝不会复活成活跃下载。
+     */
+    fun cancel(progressKey: String) {
+        val run = states[progressKey]
+        if (run != null && (run.phase == Phase.QUEUED || run.phase == Phase.DOWNLOADING)) {
+            run.cancelRequested = true
+            connections[progressKey]?.close()
+        } else {
+            // 非在途键直接收敛,同样先清盘、后除名(与 convergeCancelled 口径一致)
+            run?.cancelRequested = true
+            runCatching { partialFile(progressKey).delete() }
+            registry.clearPending(progressKey)
+            states.remove(progressKey)
+        }
+    }
+
+    /**
+     * 单键状态快照(在线页 ticker 每秒经 VM 切 IO 调):**终态(COMPLETED/FAILED)恰好回报
+     * 一次后即移出活动表** —— 之后快照不再含该键(UI 恢复 ⬇/✓,绝不重复 toast);
+     * QUEUED/DOWNLOADING/PAUSED 持久在表(暂停行必须持续显示 ▶)。
+     * 直接迭代 ConcurrentHashMap(弱一致,迭代期间移除安全),空闲零开销。
+     */
+    fun snapshot(): Map<String, DownloadState> {
+        val out = LinkedHashMap<String, DownloadState>()
+        for ((key, run) in states) {
+            out[key] = DownloadState(run.phase, run.bytesSoFar, run.bytesTotal)
+            if (run.phase == Phase.COMPLETED || run.phase == Phase.FAILED) states.remove(key)
+        }
+        return out
+    }
+
+    /**
+     * 断点恢复(在线页 VM init 在 IO 调一次):扫 pending 登记,断点文件在 → 恢复为
+     * **PAUSED**(行尾显示 ▶,点按才续传 —— 不自动续传,避免无谓流量/计量网络意外);
+     * 断点文件已不在(用户清理/损坏)→ 清 pending,该键回 ⬇ 可重下。v1 旧形态 pending
+     * 已在登记表层优雅丢弃(见 [DownloadRegistry.pendingRecords]),此处只见 v2 记录。
+     */
+    fun restoreInterrupted() {
+        for ((key, rec) in registry.pendingRecords()) {
+            val partial = File(rec.partialPath)
+            if (partial.exists()) {
+                states.putIfAbsent(
+                    key,
+                    DownloadRun().apply {
+                        phase = Phase.PAUSED
+                        bytesSoFar = partial.length()
+                        // 总量未知:重启后首次续传时由响应头校准,UI 守卫报 0%
+                    },
+                )
+            } else {
+                registry.clearPending(key)
+            }
+        }
     }
 
     /** 已下载登记键集(在线页行尾「✓ 已下载」与防重复下载守卫用)。 */
     fun downloadedKeys(): Set<String> = registry.downloadedKeys()
-
-    /**
-     * 进程死亡期完成下载的对账补录(在线页 VM init 在 IO 调一次):
-     * 读出全部 pending(key,title)并清空,再对本应用全部成功任务按**标题**对账 ——
-     * - 唯一匹配且无其他 pending 共享该标题 → 登记 key→path,pending 消费;
-     * - 歧义(多任务同标题 / 多 pending 同标题)→ 保守跳过并保留 pending
-     *   (错误打 ✓ 比漏打 ✓ 更糟,宁可让用户多下一次);
-     * - 无匹配 → 保留 pending 等下次(任务可能仍在下载/下一周期再对)。
-     */
-    suspend fun reconcilePending() {
-        val pending = registry.pendingRecords() // 读 + 清空,保留项在下方重写回登记表
-        if (pending.isEmpty()) return
-        val tasks = taskSource()
-        if (tasks.isEmpty()) {
-            // 无成功任务可对账(全失败/查询异常):全部原样保留
-            pending.forEach { (key, title) -> registry.recordPending(key, title) }
-            return
-        }
-        for ((key, title) in pending) {
-            val titlePendingCount = pending.values.count { it == title }
-            val matches = tasks.filter { it.first == title }
-            if (matches.size == 1 && titlePendingCount == 1) {
-                registry.record(key, matches.single().second)
-            } else {
-                registry.recordPending(key, title) // 歧义/无匹配:保留待下次
-            }
-        }
-    }
-
-    // ---------- 取消在途下载 ----------
-
-    /**
-     * 取消在途下载(调用方在 IO):按进度键反查 downloadId(遍历 [keyByDownloadId] 与 [tracked],
-     * 两者可能不同步 —— 快照消费终态会移除 tracked 但保留 id 映射)后系统侧 [DownloadManager.remove]。
-     *
-     * **无条件收敛**:remove 抛异常或反查不到 id(任务已被系统清除/重复点击)时,
-     * 跟踪表、id 映射、pending 登记一律照清 —— 陈旧百分比行绝不允许变成不可取消的行。
-     * 幂等:重复取消安全。
-     */
-    fun cancel(progressKey: String) {
-        val ids = buildList {
-            for ((id, key) in keyByDownloadId) if (key == progressKey) add(id)
-            for ((id, enqueued) in tracked) if (enqueued.key == progressKey) add(id)
-        }.distinct()
-        for (id in ids) {
-            try {
-                downloadManager.remove(id)
-            } catch (e: Exception) {
-                // 系统侧移除失败(任务已消失/ROM 差异):忽略,本地状态照样收敛
-            }
-            tracked.remove(id)
-            keyByDownloadId.remove(id)
-        }
-        registry.clearPending(progressKey)
-    }
 
     // ---------- 删除已下载 ----------
 
@@ -215,8 +252,10 @@ class TrackDownloader(
      * 3. 删除成功 → 清登记 + 尽力按路径清媒体库旧行(乐库条目立即消失;该步失败不影响结果)。
      * 再失败 → 返回 false:VM 保留 ✓ 并提示「删除失败」,引导用户走系统文件管理器 ——
      * 诚实的失败优于静默丢状态(登记还在,✓ 与文件现状一致)。
+     * 另:无论走哪级,该键的**断点文件一并删除**(设计要求;失败尽力而为不阻断主阶梯)。
      */
     fun deleteDownloaded(progressKey: String): Boolean {
+        runCatching { partialFile(progressKey).delete() }
         val path = registry.pathOf(progressKey)
         if (path == null) {
             // 登记已无路径:纯清理(幂等),行尾回 ⬇
@@ -291,223 +330,245 @@ class TrackDownloader(
      */
     private fun mediaCollection(): Uri = MediaStore.Files.getContentUri("external")
 
-    // ---------- 下载进度(App 内百分比) ----------
+    // ---------- 串行 worker(单写者) ----------
 
-    /**
-     * 在途下载进度快照:进度键 → 展示百分比。在线页 ticker 每秒调一次(经 VM 切 IO 调度)。
-     *
-     * 语义与防御:
-     * - 快路径:无在途任务直接返回空表,**不做任何查询**(空闲零开销);
-     * - 终态恰好上报一次:STATUS_SUCCESSFUL → 100、STATUS_FAILED → -1,上报后立即解除跟踪,
-     *   之后快照不再含该键(UI 恢复 ⬇ 图标,绝不重复 toast);
-     * - PENDING/RUNNING/PAUSED → 字节比取整并 clamp 0..99:总量未知(真机 ROM 常见 -1/0)时报 0;
-     *   终态 100/-1 永不经过除法,除零不可能发生;
-     * - 游标为空:入队后 [ENQUEUE_GRACE_MS] 内系统查询可能还看不到任务(入队可见性竞态),
-     *   宽限期内跳过该任务不误报;超期仍查不到 → 视为任务已被系统清除,报 -1 并解除跟踪;
-     * - 单个任务的查询异常只跳过该任务,不影响其余(直接迭代 ConcurrentHashMap,弱一致,
-     *   迭代期间移除安全)。
-     *
-     * 线程要求:**必须在非主线程调用** —— DownloadManager.query 是 binder 调用,
-     * 主线程直呼会卡顿乃至 ANR(VM 侧已包 Dispatchers.IO)。
-     */
-    fun progressSnapshot(): Map<String, Int> {
-        if (tracked.isEmpty()) return emptyMap()
-        val snapshot = LinkedHashMap<String, Int>()
-        for ((id, enqueued) in tracked) {
-            val status = try {
-                statusQuery(id)
-            } catch (e: Exception) {
-                continue // 该任务查询本身抛异常(ROM 差异/测试假体):只跳过它
-            }
-            if (status == null) {
-                // 游标空:宽限期内视为入队可见性竞态,静默跳过;超期 → 任务被清,一次性报失败
-                if (nowMs() - enqueued.enqueuedAtMs < ENQUEUE_GRACE_MS) continue
-                snapshot[enqueued.key] = PROGRESS_FAILED
-                tracked.remove(id)
-                continue
-            }
-            when (status.status) {
-                DownloadManager.STATUS_SUCCESSFUL -> {
-                    snapshot[enqueued.key] = PROGRESS_DONE
-                    tracked.remove(id)
-                    // 已下载登记(路 2/2,幂等):与 100 上报同一分支顺手登记;
-                    // 此刻取不到路径(个别 ROM/时序)则不记,由完成广播补录,两路都不行则该曲保持可下载
-                    localPathOf(id)?.let { path -> registry.record(enqueued.key, path) }
-                }
-
-                DownloadManager.STATUS_FAILED -> {
-                    snapshot[enqueued.key] = PROGRESS_FAILED
-                    tracked.remove(id)
-                }
-
-                else -> {
-                    // PENDING/RUNNING/PAUSED:总量未知(≤0)时报 0;否则字节比 clamp 0..99
-                    // (Long 运算防溢出,coerce 用 Long 边界,回传 Int 展示值)
-                    val percent = if (status.bytesTotal <= 0) {
-                        0
-                    } else {
-                        ((status.bytesSoFar * 100) / status.bytesTotal)
-                            .coerceIn(0L, 99L)
-                            .toInt()
-                    }
-                    snapshot[enqueued.key] = percent
-                }
+    /** 队列消费者处理单个任务:入口先收敛取消意图,再跑传输,最后按终局收敛状态。 */
+    private fun process(spec: Spec) {
+        val run = states[spec.key] ?: return // 已被取消收敛除名:无事可做
+        if (run.cancelRequested) {
+            convergeCancelled(spec.key)
+            return
+        }
+        run.phase = Phase.DOWNLOADING
+        val partial = partialFile(spec.key)
+        val outcome = try {
+            runTransfer(spec, run, partial)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // 阻塞读被外部 close() 打断也落在这里:按意图分诊(评审 A2),否则算真失败
+            when {
+                run.cancelRequested -> Outcome.CANCELLED
+                run.pauseRequested -> Outcome.PAUSED
+                else -> Outcome.FAILED
             }
         }
-        return snapshot
+        when (outcome) {
+            Outcome.COMPLETED -> convergeCompleted(spec, partial)
+            Outcome.PAUSED -> convergePaused(spec, partial)
+            Outcome.CANCELLED -> convergeCancelled(spec.key)
+            Outcome.FAILED -> run.phase = Phase.FAILED // 断点保留:⬇ 再点自动续传
+        }
+        connections.remove(spec.key)
+    }
+
+    /**
+     * 单次传输:打开连接 → 206/200 分诊(评审 A1)→ 逐块读 + 每轮迭代检查意图(评审 A2)
+     * → Content-Length 校验(短读 = FAILED 保断点,恰好读满 = 成功)。
+     */
+    private fun runTransfer(spec: Spec, run: DownloadRun, partial: File): Outcome {
+        val resumeFrom = if (partial.exists()) partial.length() else 0L
+        val headers = buildMap {
+            authHeaderFor(spec.track.sourceId)?.let { put(AUTH_HEADER, it) }
+        }
+        val conn = transport.open(spec.url, headers, resumeFrom)
+        connections[spec.key] = conn
+        try {
+            if (run.cancelRequested) return Outcome.CANCELLED
+            if (run.pauseRequested) return Outcome.PAUSED
+            val code = conn.responseCode()
+            // 206 且确有断点 = 续传命中,追加;其余(200 等)= 全量重下,从 0 截断写
+            val append = code == HTTP_PARTIAL && resumeFrom > 0
+            val base = if (append) resumeFrom else 0L
+            val contentLength = conn.contentLength()
+            // 总量 = 基线 + 本次响应长度;Content-Length 缺失(<0)→ 总量未知,UI 守卫报 0%
+            run.bytesTotal = if (contentLength >= 0) base + contentLength else 0L
+            run.bytesSoFar = base
+            val input: InputStream = conn.stream()
+            partial.parentFile?.mkdirs()
+            FileOutputStream(partial, append).use { out ->
+                val buf = ByteArray(BUFFER_BYTES)
+                var written = 0L
+                while (true) {
+                    // 每轮迭代先看意图:配合外部 close(),暂停/取消毫秒级生效(评审 A2)
+                    if (run.cancelRequested) return Outcome.CANCELLED
+                    if (run.pauseRequested) return Outcome.PAUSED
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    out.write(buf, 0, n)
+                    written += n
+                    run.bytesSoFar = base + written
+                }
+                // 循环出口(EOF)再看一次意图:暂停/取消恰好发生在阻塞读结束的瞬间时,
+                // 意图优先于短读判定 —— 否则 close 导致的 EOF 会被误判成传输短读 FAILED
+                if (run.cancelRequested) return Outcome.CANCELLED
+                if (run.pauseRequested) return Outcome.PAUSED
+                out.flush()
+                // 短读 = 传输不完整:FAILED(断点保留可重试);恰好读满才算成功(评审 A1)
+                if (contentLength >= 0 && base + written < run.bytesTotal) return Outcome.FAILED
+            }
+            return Outcome.COMPLETED
+        } finally {
+            runCatching { conn.close() } // 幂等;正常路径也收尾,防句柄泄漏
+        }
+    }
+
+    /** 完成收敛:落盘公共目录 → MediaScanner → 登记 key→path → 清 pending → COMPLETED(恰报一次)。 */
+    private fun convergeCompleted(spec: Spec, partial: File) {
+        val run = states[spec.key] ?: return
+        // 取消意图优先:用户在传输刚结束时点了取消,不再落盘发布(半截文件一并清掉)
+        if (run.cancelRequested) {
+            convergeCancelled(spec.key)
+            return
+        }
+        try {
+            val publicPath = publishToMusic(spec, partial)
+            // 扫描失败非致命:文件已落盘,扫描只是让系统媒体库尽快可见 —— 失败不能反悔成
+            // FAILED(此时断点已删,重下只会产生重复文件);登记/清 pending 仍视为致命
+            runCatching { scanner(arrayOf(publicPath)) }
+            registry.record(spec.key, publicPath)
+            registry.clearPending(spec.key)
+            run.phase = Phase.COMPLETED
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // 落盘失败:断点保留(FAILED 可重试),绝不能丢用户已下载的字节
+            run.phase = Phase.FAILED
+        }
+    }
+
+    /** 暂停收敛:转 PAUSED(快照持续显示)+ pending 重写断点路径(进程死亡后可恢复暂停态)。 */
+    private fun convergePaused(spec: Spec, partial: File) {
+        val run = states[spec.key] ?: return
+        // 取消意图优先于暂停:取消与暂停收敛竞态时,不能把已取消的键留在暂停表里复活
+        if (run.cancelRequested) {
+            convergeCancelled(spec.key)
+            return
+        }
+        run.phase = Phase.PAUSED
+        registry.recordPending(spec.key, spec.track.title, partial.absolutePath)
+    }
+
+    /** 取消收敛(唯一写者执行):删断点文件 + 清 pending + 除名 —— 行尾立即回 ⬇。
+     *  顺序有意为先清盘、后除名:外部一旦观察到状态消失(快照无此键),断点必然已删。 */
+    private fun convergeCancelled(key: String) {
+        runCatching { partialFile(key).delete() }
+        registry.clearPending(key)
+        states.remove(key)
+    }
+
+    // ---------- 完成落盘(评审 A5) ----------
+
+    /**
+     * 完成落盘,版本分支:API < 29 File API 直拷(公共 Music/M_PLAYER);API >= 29 MediaStore
+     * 插入(RELATIVE_PATH = Music/M_PLAYER,免权限),写后回查 DATA 记录真实路径。
+     * 同名冲突不覆盖,数字后缀 -1、-2…(原 DownloadManager 行为);失败上抛 → FAILED 保断点。
+     */
+    private fun publishToMusic(spec: Spec, partial: File): String {
+        val dir = File(
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC),
+            DIR_NAME,
+        )
+        dir.mkdirs()
+        val target = uniqueTarget(dir, DownloadFileName.from(spec.url, spec.track.trackId))
+        return if (Build.VERSION.SDK_INT >= 29) {
+            publishViaMediaStore(partial, target)
+        } else {
+            // ≤28 已授 WRITE_EXTERNAL_STORAGE(manifest maxSdkVersion=29 对齐),File API 直拷
+            partial.copyTo(target, overwrite = false)
+            partial.delete()
+            target.absolutePath
+        }
+    }
+
+    /**
+     * API >= 29 落盘:插入空行(DISPLAY_NAME + RELATIVE_PATH)→ openOutputStream 写入
+     * (失败删半成品行,不留 0 字节垃圾)→ 回查 DATA(媒体库可能改名,记录真实落点;
+     * 回查失败用计算路径兜底)。
+     */
+    private fun publishViaMediaStore(partial: File, target: File): String {
+        val resolver = appContext.contentResolver
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, target.name)
+            put(MediaStore.MediaColumns.MIME_TYPE, mimeTypeOf(target.name))
+            put(MediaStore.MediaColumns.RELATIVE_PATH, "$RELATIVE_DIR/")
+        }
+        val uri = resolver.insert(MediaStore.Audio.Media.getContentUri("external"), values)
+            ?: throw IllegalStateException("MediaStore 插入返回 null")
+        try {
+            resolver.openOutputStream(uri)?.use { out ->
+                partial.inputStream().use { input -> input.copyTo(out) }
+            } ?: throw IllegalStateException("MediaStore 输出流打开失败")
+        } catch (e: Exception) {
+            runCatching { resolver.delete(uri, null, null) }
+            throw e
+        }
+        partial.delete()
+        return resolver.query(uri, arrayOf(MediaStore.MediaColumns.DATA), null, null, null)?.use { c ->
+            val idx = c.getColumnIndexOrThrow(MediaStore.MediaColumns.DATA)
+            if (c.moveToFirst()) c.getString(idx) else null
+        } ?: target.absolutePath
+    }
+
+    /** 同名冲突不覆盖:晴天.mp3 在 → 晴天-1.mp3,再撞 → 晴天-2.mp3……(原 DownloadManager 行为)。 */
+    private fun uniqueTarget(dir: File, baseName: String): File {
+        var candidate = File(dir, baseName)
+        var suffix = 1
+        while (candidate.exists()) {
+            val dot = baseName.lastIndexOf('.')
+            candidate = if (dot > 0) {
+                File(dir, "${baseName.substring(0, dot)}-$suffix${baseName.substring(dot)}")
+            } else {
+                File(dir, "$baseName-$suffix")
+            }
+            suffix++
+        }
+        return candidate
+    }
+
+    /** 扩展名 → MIME(未知回退 application/octet-stream;媒体库插入必填)。 */
+    private fun mimeTypeOf(name: String): String {
+        val ext = name.substringAfterLast('.', "").lowercase()
+        return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+            ?: "application/octet-stream"
     }
 
     // ---------- 私有工具 ----------
 
-    private fun enqueueDownload(track: SourceTrack, url: String): Long {
-        // 落公共 Music/M_PLAYER(M3-2):系统下载进程直写公共目录,应用无需存储权限;
-        // MediaScanner 不排除该目录,扫描后可进曲库
-        val request = DownloadManager.Request(Uri.parse(url))
-            .setTitle(track.title)
-            .setDescription(track.artist ?: "")
-            .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-            .setAllowedOverMetered(true)
-            .setDestinationInExternalPublicDir(
-                Environment.DIRECTORY_MUSIC,
-                "$DIR_NAME/${DownloadFileName.from(url, track.trackId)}",
-            )
-        authHeaderFor(track.sourceId)?.let { request.addRequestHeader(AUTH_HEADER, it) }
-        return downloadManager.enqueue(request)
-    }
-
-    private fun queryLocalPath(downloadId: Long): String? {
-        downloadManager.query(DownloadManager.Query().setFilterById(downloadId)).use { cursor ->
-            if (!cursor.moveToFirst()) return null
-            if (cursor.getInt(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS)) !=
-                DownloadManager.STATUS_SUCCESSFUL
-            ) {
-                return null
-            }
-            val localUri = cursor.getString(
-                cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_LOCAL_URI),
-            ) ?: return null
-            return localPathOfUri(localUri)
-        }
-    }
-
-    /** 单任务状态查询:注入优先(单测),否则走真实实现。 */
-    private fun statusQuery(id: Long): DownloadStatus? {
-        val injected = queryStatusOrNull ?: return queryStatus(id)
-        return injected(id)
-    }
-
-    /** 成功任务列表:注入优先(单测),否则走真实实现。 */
-    private fun taskSource(): List<Pair<String, String>> {
-        val injected = successfulTasksOrNull ?: return successfulTasks()
-        return injected()
-    }
-
     /**
-     * 真实成功任务实现:无过滤查询(DownloadManager 天然只返回**本应用**发起的任务),
-     * 逐行读成功任务的标题 + 本地路径;单行异常隔离跳过,整表异常 → 空表(对账放弃,pending 保留)。
+     * 断点文件:app 私有 `filesDir/partial/<清洗后的键>-<稳定指纹>`(键含 `/`、`:` 等路径字符,
+     * 必须清洗防目录穿越;指纹用 String.hashCode —— Java 规范固定公式,跨进程稳定)。
+     * 断点只在取消/删除时清,失败与进程死亡均保留。internal 仅供单测直接断言/播种。
      */
-    private fun successfulTasks(): List<Pair<String, String>> = try {
-        downloadManager.query(DownloadManager.Query()).use { cursor ->
-            buildList {
-                while (cursor.moveToNext()) {
-                    try {
-                        if (cursor.getInt(
-                                cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS),
-                            ) != DownloadManager.STATUS_SUCCESSFUL
-                        ) {
-                            continue
-                        }
-                        val title = cursor.getString(
-                            cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_TITLE),
-                        ) ?: continue
-                        val localUri = cursor.getString(
-                            cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_LOCAL_URI),
-                        ) ?: continue
-                        localPathOfUri(localUri)?.let { add(title to it) }
-                    } catch (e: Exception) {
-                        continue // 单行异常(ROM 差异/列缺失)只丢该行
-                    }
-                }
-            }
-        }
-    } catch (e: Exception) {
-        emptyList()
-    }
+    internal fun partialFile(progressKey: String): File =
+        File(File(appContext.filesDir, PARTIAL_DIR), sanitizeKey(progressKey))
 
-    /**
-     * 真实状态实现:DownloadManager 查单任务的 status/已下载字节/总字节;
-     * 整体 try/catch,任何异常(ROM 差异、列缺失)收敛为 null,由宽限期逻辑兜底。
-     */
-    private fun queryStatus(id: Long): DownloadStatus? = try {
-        downloadManager.query(DownloadManager.Query().setFilterById(id)).use { cursor ->
-            if (!cursor.moveToFirst()) {
-                null
-            } else {
-                DownloadStatus(
-                    status = cursor.getInt(
-                        cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS),
-                    ),
-                    bytesSoFar = cursor.getLong(
-                        cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR),
-                    ),
-                    bytesTotal = cursor.getLong(
-                        cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES),
-                    ),
-                )
-            }
-        }
-    } catch (e: Exception) {
-        null
-    }
+    private fun sanitizeKey(key: String): String =
+        "${key.replace(ILLEGAL_KEY_CHARS, "_").take(80)}-${Integer.toHexString(key.hashCode())}"
 
-    /**
-     * 本地 uri → 可扫描路径。file://(公共 Music/M_PLAYER 落点的常规形态,真机 DownloadProvider
-     * 对 DESTINATION_FILE_URI 上报 file uri)直接取路径;content://(个别系统版本上报媒体 uri)
-     * 原样交给 MediaScanner(M3-2 验证口径:Robolectric shadow 的 COLUMN_LOCAL_URI 恒为请求
-     * destination 即 file://,content 分支为防御性兜底,单测不可达)。设备上 POSIX 路径 → uri.path
-     * 恒有值;非 POSIX 宿主(如 Windows 跑 Robolectric)的反斜杠路径会被 Uri 当作 authority、
-     * path 为空,此时从 schemeSpecificPart 还原,避免把空串递给 MediaScanner 静默丢扫描。
-     */
-    private fun localPathOfUri(localUri: String): String? {
-        val uri = Uri.parse(localUri)
-        if (uri.scheme == "content") return uri.toString()
-        uri.path?.takeIf { it.isNotEmpty() }?.let { return it }
-        if (uri.scheme == "file") {
-            return uri.schemeSpecificPart
-                ?.removePrefix("//")
-                ?.takeIf { it.isNotEmpty() }
-        }
-        return null
-    }
+    /** 历史调用形态(无进度键)的派生键:与 UI 的 `sourceId:trackId` 规则一致。 */
+    private fun derivedKey(track: SourceTrack): String = "${track.sourceId}:${track.trackId}"
 
     private companion object {
         const val DIR_NAME = "M_PLAYER"
+        const val RELATIVE_DIR = "Music/M_PLAYER"
         const val AUTH_HEADER = "Authorization"
+        const val PARTIAL_DIR = "partial"
 
-        /** 入队可见性宽限期:刚入队的任务在系统查询中可能暂不可见,期间游标空不误报失败。 */
-        const val ENQUEUE_GRACE_MS = 10_000L
+        /** 读写缓冲:64KB 兼顾吞吐与暂停响应粒度(每 64KB 至少检查一次意图)。 */
+        const val BUFFER_BYTES = 64 * 1024
 
-        /** 进度终态信号:100 = 完成,-1 = 失败(一次性上报后解除跟踪)。 */
-        const val PROGRESS_DONE = 100
-        const val PROGRESS_FAILED = -1
+        /** HTTP 206 Partial Content:服务器接受 Range,从断点追加。 */
+        const val HTTP_PARTIAL = 206
+
+        val ILLEGAL_KEY_CHARS = Regex("""[/\\:*?"<>|]""")
     }
 }
 
 /**
- * 单个下载任务的状态快照(进度查询注入点的返回类型,取值与 DownloadManager.Cursor 列一一对应)。
- * 声明为 `public` 仅为编译约束:公开构造器签名暴露此类型,private/internal 均报
- * EXPOSED_PARAMETER_TYPE;本体只是不可变数据载体,语义仍属模块内实现细节,勿在别处滥用。
- */
-data class DownloadStatus(
-    val status: Int,
-    val bytesSoFar: Long,
-    val bytesTotal: Long,
-)
-
-/**
  * 下载文件名推导:URL 去 query 取末段并 URL 解码(还原中文/空格);
  * 空/非法回退 "mplayer_<清洗后的 trackId>";统一清洗非法字符,无扩展名补 .mp3。
- * 同名冲突由 DownloadManager 自动加后缀,此处不处理。
+ * 同名冲突由完成落盘阶段([TrackDownloader] uniqueTarget)加数字后缀,此处不处理。
  */
 object DownloadFileName {
 

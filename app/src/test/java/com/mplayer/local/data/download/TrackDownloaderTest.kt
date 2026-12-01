@@ -1,23 +1,25 @@
 package com.mplayer.local.data.download
 
-import android.app.Application
-import android.app.DownloadManager
 import android.content.ContentProvider
+import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
-import android.content.Intent
 import android.database.Cursor
 import android.database.MatrixCursor
 import android.net.Uri
 import android.os.Environment
-import android.os.Looper
 import android.provider.MediaStore
 import androidx.test.core.app.ApplicationProvider
 import com.mplayer.local.data.source.MusicSource
 import com.mplayer.local.data.source.SourceException
 import com.mplayer.local.data.source.SourceManager
 import com.mplayer.local.data.source.SourceTrack
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.InputStream
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -28,21 +30,24 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowContentResolver
-import org.robolectric.shadows.ShadowMediaScannerConnection
 
 /**
- * TrackDownloader 全链路测试(Robolectric shadow,不触外网):
- * - resolve 失败/平台不允许 → 对应 Result 且不 enqueue;
- * - 正常路径 → enqueue 参数(URL/标题/描述/目标文件名/鉴权头/计量网络);
- * - 完成广播 → 查本地路径并触发 MediaScanner 扫描(ShadowDownloadManager + ShadowMediaScannerConnection);
- * - 下载进度快照:注入假状态查询/假时钟,覆盖 RUNNING 百分比、总量未知、终态一次性上报、
- *   单任务查询异常隔离、入队宽限期、无键不跟踪、空闲零查询;
- * - 已下载登记:入队写 pending、完成广播/快照终态两路冗余登记 key→path、
- *   reconcilePending 按标题唯一匹配对账补录(歧义保守跳过);
- * - 取消在途:解除跟踪 + 清 pending,无条件收敛(重复取消/未入队键不崩);
+ * TrackDownloader 全链路测试(Robolectric + 假 transport,零真实 socket):
+ * - resolve 失败/平台不允许 → 对应 Result 且不写 pending;
+ * - 传输矩阵(评审 A1):206 → 从断点偏移追加;200 → 截断半截文件全量重下(续拼腐坏守卫);
+ *   Content-Length 短读 → FAILED 且断点保留;恰好读满 → COMPLETED;
+ *   鉴权头按源注入;Range 起点 = 断点长度;
+ * - 暂停/取消(评审 A2):流耗尽后阻塞读,暂停/取消外部 close 强断 → 毫秒级退出;
+ *   暂存断点 + pending 更新;取消删断点 + 清 pending + 状态除名(未知键/重复键不崩);
+ * - 完成落盘(评审 A5):@Config(sdk) 版本分支 —— <29 File API 直拷公共 Music/M_PLAYER;
+ *   >=29 MediaStore 插入(openOutputStream 假体收字节 + 回查 DATA);
+ *   同名冲突加数字后缀 -1 不覆盖;MediaScanner 扫描;登记 + 清 pending;
+ * - 断点恢复:pending + 断点在 → PAUSED(不自动续传);断点缺失 → 清 pending;
+ *   v1 旧形态 pending 容忍不崩;
  * - 删除阶梯:直删成功清理登记与媒体库旧行 / 登记缺失或文件已被外部删 → 纯清理 / 直删失败走
- *   MediaStore 回退(FakeMediaStoreProvider 假体,不触真媒体库);
+ *   MediaStore 回退(FakeMediaStoreProvider 假体,不触真媒体库)/ 断点文件一并删除;
  * - [DownloadFileName.from] 的解码/回退/非法字符/补扩展名规则。
  */
 @RunWith(RobolectricTestRunner::class)
@@ -73,39 +78,17 @@ class TrackDownloaderTest {
     private val context = ApplicationProvider.getApplicationContext<Context>()
     private val registry = DownloadRegistry(context)
 
-    @Before
-    fun clearRegistryPrefs() {
-        // 登记表落 SharedPreferences,清空避免测试间串扰
-        context.getSharedPreferences("download_registry", Context.MODE_PRIVATE)
-            .edit()
-            .clear()
-            .apply()
-    }
-
-    /** 可脚本化的状态查询假体:按 downloadId 回放 [DownloadStatus](未配置 = 游标空),记录查询次数。 */
-    private class FakeStatusQuery {
-        val queries = mutableListOf<Long>()
-        private val statuses = mutableMapOf<Long, DownloadStatus>()
-
-        fun put(id: Long, status: DownloadStatus) {
-            statuses[id] = status
-        }
-
-        operator fun invoke(id: Long): DownloadStatus? {
-            queries += id
-            return statuses[id]
-        }
-    }
-
     /**
-     * 假媒体库提供器(注册在 authority "media" 下,供 MediaStore 删除阶梯回退测试):
-     * 内存表 id→DATA,支持「DATA=? 过滤查询」与「按行 id / 按 DATA 过滤删除」,
-     * 只实现删除阶梯用到的最小面。Robolectric 不自动 attachInfo,假体不使用 getContext()。
+     * 假媒体库提供器(注册在 authority "media" 下):内存表 id→DATA,支持
+     * 「DATA=? 过滤查询」「按行 id 查询/删除」「按 DATA 过滤删除」与**插入**
+     * (DATA 由 RELATIVE_PATH + DISPLAY_NAME 派生,>=29 完成落盘回查 DATA 用)。
+     * Robolectric 不自动 attachInfo,假体不使用 getContext()。
      */
     private class FakeMediaStoreProvider : ContentProvider() {
         val rows = LinkedHashMap<Long, String>()
         private var nextId = 1L
 
+        /** 测试播种:直接登记一条媒体库行。 */
         fun insert(data: String) {
             rows[nextId++] = data
         }
@@ -114,7 +97,13 @@ class TrackDownloaderTest {
 
         override fun getType(uri: Uri): String? = null
 
-        override fun insert(uri: Uri, values: ContentValues?): Uri? = null
+        override fun insert(uri: Uri, values: ContentValues?): Uri? {
+            val display = values?.getAsString(MediaStore.MediaColumns.DISPLAY_NAME) ?: return null
+            val relative = values.getAsString(MediaStore.MediaColumns.RELATIVE_PATH) ?: ""
+            val id = nextId++
+            rows[id] = "${relative.trimEnd('/')}/$display"
+            return ContentUris.withAppendedId(uri, id)
+        }
 
         override fun update(
             uri: Uri,
@@ -130,10 +119,18 @@ class TrackDownloaderTest {
             args: Array<out String>?,
             sortOrder: String?,
         ): Cursor {
-            val filter = args?.firstOrNull()
+            val rowId = uri.lastPathSegment?.toLongOrNull()
+            val matches = when {
+                // 单行查询:content://media/…/<id>(完成落盘回查 DATA)
+                rowId != null && rows.containsKey(rowId) -> rows.filterKeys { it == rowId }
+
+                else -> {
+                    val filter = args?.firstOrNull()
+                    rows.filterValues { filter == null || it == filter }
+                }
+            }
             return MatrixCursor(arrayOf(MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DATA)).apply {
-                rows.filterValues { filter == null || it == filter }
-                    .forEach { (id, data) -> addRow(arrayOf<Any>(id, data)) }
+                matches.forEach { (id, data) -> addRow(arrayOf<Any>(id, data)) }
             }
         }
 
@@ -151,30 +148,106 @@ class TrackDownloaderTest {
         }
     }
 
+    /** 脚本化字节流:按序吐出 chunk;[blockWhenDrained] = 耗尽后阻塞直到 close()(慢网形态)。 */
+    private class ScriptedStream(
+        vararg chunks: String,
+        private val blockWhenDrained: Boolean = false,
+    ) : InputStream() {
+        private val remaining = ArrayDeque(chunks.map { it.toByteArray(Charsets.UTF_8) })
+        private val drained = CountDownLatch(1)
+
+        override fun read(): Int = -1
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            val next = remaining.removeFirstOrNull()
+            if (next != null) {
+                next.copyInto(b, off)
+                return next.size
+            }
+            if (!blockWhenDrained) return -1
+            // 模拟慢网:阻塞读,直到暂停/取消从外部 close() 强断(评审 A2 的可控形态)
+            drained.await(10, TimeUnit.SECONDS)
+            return -1
+        }
+
+        override fun close() {
+            drained.countDown()
+        }
+    }
+
+    /** 可脚本化假连接:回放响应码/长度/字节流;close 计数供「外部强断」断言。 */
+    private class FakeConnection(
+        private val code: Int,
+        private val length: Long,
+        private val stream: InputStream,
+    ) : DownloadConnection {
+        val closeCount = AtomicInteger(0)
+
+        override fun responseCode(): Int = code
+
+        override fun contentLength(): Long = length
+
+        override fun stream(): InputStream = stream
+
+        override fun close() {
+            closeCount.incrementAndGet()
+            runCatching { stream.close() }
+        }
+    }
+
+    /** 可脚本化假 transport:按次序出队连接脚本(每次 open 取下一个),记录调用参数与打开的连接。 */
+    private class FakeTransport(vararg connections: FakeConnection) : DownloadTransport {
+        data class Call(val url: String, val headers: Map<String, String>, val rangeFrom: Long)
+
+        val calls = mutableListOf<Call>()
+        val opened = mutableListOf<FakeConnection>()
+        private val scripts = ArrayDeque(connections.toList())
+
+        override fun open(url: String, headers: Map<String, String>, rangeFrom: Long): DownloadConnection {
+            calls += Call(url, headers, rangeFrom)
+            return scripts.removeFirstOrNull()?.also { opened += it } ?: error("无更多连接脚本")
+        }
+    }
+
+    private lateinit var fakeMedia: FakeMediaStoreProvider
+
+    /** >=29 完成落盘经 openOutputStream 写入的字节(注册到首个插入行 URI 的假输出流)。 */
+    private lateinit var mediaStream: ByteArrayOutputStream
+
     @Before
-    fun grantSelfDeclaredReceiverPermission() {
-        // RECEIVER_NOT_EXPORTED 在 API < 34 由 androidx 用自声明 signature 权限模拟;
-        // 真实平台安装期自动授予,Robolectric 不模拟 → 测试显式授予(等价平台行为)
-        shadowOf(ApplicationProvider.getApplicationContext<Application>()).grantPermissions(
-            "${context.packageName}.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION",
-        )
+    fun setUp() {
+        // 登记表落 SharedPreferences,清空避免测试间串扰
+        context.getSharedPreferences("download_registry", Context.MODE_PRIVATE)
+            .edit()
+            .clear()
+            .apply()
+        // 公共 Music/M_PLAYER 是真实文件系统路径,跨测试、跨构建运行共享:
+        // 清掉此前测试落盘的残留(同名冲突后缀会累积),保证断言确定性
+        finalPublicDir().takeIf { it.exists() }?.deleteRecursively()
+        // 媒体库假体(完成落盘 >=29 插入/回查、删除阶梯回退共用),每次测试重注册
+        fakeMedia = FakeMediaStoreProvider()
+        ShadowContentResolver.registerProviderInternal("media", fakeMedia)
+        mediaStream = ByteArrayOutputStream()
+        // supplier 注册到静态 outputStreamMap,openOutputStream 默认路径首选消费;实例方法经 shadow 调用
+        shadowOf(context.contentResolver)
+            .registerOutputStreamSupplier(FIRST_INSERT_URI) { mediaStream }
     }
 
     /** 镜像生产闭包语义:仅 webdav 返回固定 Basic 头,其余源 null。 */
     private val webDavAuth: (String) -> String? = { if (it == "webdav") FAKE_BASIC else null }
 
-    private fun downloader(auth: (String) -> String? = webDavAuth): TrackDownloader =
-        TrackDownloader(context, manager, auth, registry)
-
-    private fun systemDownloadManager(): DownloadManager =
-        context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-
-    private fun requestOf(id: Long): DownloadManager.Request =
-        shadowOf(systemDownloadManager()).getRequest(id)!!
-
-    private fun completeIntent(id: Long): Intent =
-        Intent(DownloadManager.ACTION_DOWNLOAD_COMPLETE)
-            .putExtra(DownloadManager.EXTRA_DOWNLOAD_ID, id)
+    private fun downloader(
+        transport: DownloadTransport = FakeTransport(),
+        auth: (String) -> String? = webDavAuth,
+        scan: ((Array<String>) -> Unit)? = { },
+    ): TrackDownloader = TrackDownloader(
+        context = context,
+        manager = manager,
+        authHeaderFor = auth,
+        registry = registry,
+        transport = transport,
+        scanFilesOrNull = scan,
+    )
 
     private fun track(sourceId: String) = SourceTrack(
         sourceId = sourceId,
@@ -183,302 +256,22 @@ class TrackDownloaderTest {
         artist = "周杰伦",
     )
 
-    // ---------- Result 路由 ----------
-
-    @Test
-    fun resolve_failure_returns_failed_without_enqueue() = runTest {
-        source.downloadError = SourceException("获取下载地址失败")
-
-        val result = downloader().download(track("webdav"))
-
-        assertEquals(TrackDownloader.Result.FAILED, result)
-        assertEquals(0, shadowOf(systemDownloadManager()).getRequestCount())
+    /** 轮询等待条件成立(worker 在真实 IO 线程;超时即断言失败)。 */
+    private fun awaitUntil(timeoutMs: Long = 5_000, condition: () -> Boolean) {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (!condition() && System.currentTimeMillis() < deadline) Thread.sleep(10)
+        assertTrue(condition())
     }
 
-    @Test
-    fun resolve_null_returns_not_allowed_without_enqueue() = runTest {
-        source.downloadUrl = null
-
-        val result = downloader().download(track("webdav"))
-
-        assertEquals(TrackDownloader.Result.NOT_ALLOWED, result)
-        assertEquals(0, shadowOf(systemDownloadManager()).getRequestCount())
+    /** 轮询直到该键到达期望终态(终态恰好回报一次:捕获进断言变量后不再出现在快照)。 */
+    private fun awaitTerminal(downloader: TrackDownloader, key: String, expected: Phase): DownloadState {
+        var terminal: DownloadState? = null
+        awaitUntil {
+            downloader.snapshot()[key]?.let { if (it.phase == expected) terminal = it }
+            terminal != null
+        }
+        return terminal!!
     }
-
-    // ---------- enqueue 参数 ----------
-
-    @Test
-    fun webdav_download_enqueues_with_decoded_target_and_auth_header() = runTest {
-        source.downloadUrl = "https://dav.example.com/music/%E6%99%B4%E5%A4%A9%20%E7%89%88.mp3"
-
-        val result = downloader().download(track("webdav"))
-
-        assertEquals(TrackDownloader.Result.STARTED, result)
-        val shadow = shadowOf(requestOf(0L))
-        assertEquals(
-            Uri.parse("https://dav.example.com/music/%E6%99%B4%E5%A4%A9%20%E7%89%88.mp3"),
-            shadow.getUri(),
-        )
-        assertEquals("晴天", shadow.getTitle().toString())
-        assertEquals("周杰伦", shadow.getDescription().toString())
-        // 中文/空格解码进目标文件名,落在公共音乐目录 M_PLAYER 子目录(M3-2:系统下载进程
-        // 直写公共目录,MediaScanner 不排除;与框架 setDestinationInExternalPublicDir 的
-        // withAppendedPath 语义一致,故用同构断言)
-        val publicMusic = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC)
-        assertEquals(
-            Uri.withAppendedPath(Uri.fromFile(publicMusic), "M_PLAYER/晴天 版.mp3"),
-            shadow.getDestination(),
-        )
-        // 仅 webdav 携带 Basic 头(fake authHeaderFor)
-        val headers = shadow.getRequestHeaders()
-        assertEquals(1, headers.size)
-        assertEquals("Authorization", headers[0].first)
-        assertEquals(FAKE_BASIC, headers[0].second)
-        // 系统下载完成通知 + 允许移动网络
-        assertEquals(
-            DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED,
-            shadow.getNotificationVisibility(),
-        )
-        assertTrue(shadow.getAllowedOverMetered())
-    }
-
-    @Test
-    fun non_webdav_download_has_no_auth_header() = runTest {
-        val jamendo = FakeSource("jamendo", "Jamendo")
-        jamendo.downloadUrl = "https://dl.example.com/42.mp3"
-        val jamendoManager = SourceManager(listOf(jamendo))
-
-        val result = TrackDownloader(context, jamendoManager, webDavAuth, registry)
-            .download(track("jamendo"))
-
-        assertEquals(TrackDownloader.Result.STARTED, result)
-        assertTrue(shadowOf(requestOf(0L)).getRequestHeaders().isEmpty())
-    }
-
-    // ---------- 完成广播 → MediaStore 扫描 ----------
-
-    @Test
-    fun download_complete_broadcast_triggers_media_scan() = runTest {
-        source.downloadUrl = "https://dav.example.com/music/%E6%99%B4%E5%A4%A9%20%E7%89%88.mp3"
-        val downloader = downloader()
-
-        // download 只回 Result;shadow 首次 enqueue 的 downloadId 固定为 0
-        downloader.download(track("webdav"))
-        shadowOf(requestOf(0L)).setStatus(DownloadManager.STATUS_SUCCESSFUL)
-        context.sendBroadcast(completeIntent(0L))
-        shadowOf(Looper.getMainLooper()).idle() // 广播经主 looper 队列分发
-
-        assertTrue(
-            ShadowMediaScannerConnection.getSavedPaths().any {
-                it.endsWith("晴天 版.mp3") && it.contains("M_PLAYER")
-            },
-        )
-    }
-
-    @Test
-    fun broadcast_before_download_success_does_not_scan() = runTest {
-        source.downloadUrl = "https://dl.example.com/42.mp3"
-        downloader().download(track("webdav"))
-        // shadow 默认 status=0(未成功),不应触发扫描
-        context.sendBroadcast(completeIntent(0L))
-        shadowOf(Looper.getMainLooper()).idle()
-
-        assertTrue(ShadowMediaScannerConnection.getSavedPaths().isEmpty())
-    }
-
-    @Test
-    fun broadcast_for_unknown_id_does_not_scan() = runTest {
-        source.downloadUrl = "https://dl.example.com/42.mp3"
-        downloader().download(track("webdav"))
-
-        context.sendBroadcast(completeIntent(999L))
-        shadowOf(Looper.getMainLooper()).idle()
-
-        assertTrue(ShadowMediaScannerConnection.getSavedPaths().isEmpty())
-    }
-
-    @Test
-    fun localPathOf_returns_null_unfinished_and_path_when_successful() = runTest {
-        source.downloadUrl = "https://dav.example.com/music/%E6%99%B4%E5%A4%A9%20%E7%89%88.mp3"
-        val downloader = downloader()
-        downloader.download(track("webdav")) // downloadId = 0
-
-        assertNull(downloader.localPathOf(0L)) // 未成功
-
-        shadowOf(requestOf(0L)).setStatus(DownloadManager.STATUS_SUCCESSFUL)
-        assertEquals("晴天 版.mp3", File(downloader.localPathOf(0L)!!).name)
-    }
-
-    // ---------- 下载进度快照(progressSnapshot) ----------
-
-    /** 进度测试公共前置:URL 可解析 + 注入假状态查询/假时钟,发起一个带进度键的下载(downloadId = 0)。 */
-    private fun progressDownloader(
-        query: FakeStatusQuery,
-        now: () -> Long = { 1_000L },
-    ): TrackDownloader {
-        source.downloadUrl = "https://dl.example.com/42.mp3"
-        return TrackDownloader(
-            context = context,
-            manager = manager,
-            authHeaderFor = webDavAuth,
-            registry = registry,
-            queryStatusOrNull = { query(it) },
-            nowMs = now,
-        )
-    }
-
-    @Test
-    fun progress_running_reports_byte_ratio_percent() = runTest {
-        val query = FakeStatusQuery()
-        val downloader = progressDownloader(query)
-        downloader.download(track("webdav"), "webdav:42") // downloadId = 0
-        query.put(0L, DownloadStatus(DownloadManager.STATUS_RUNNING, 340L, 1_000L))
-
-        assertEquals(mapOf("webdav:42" to 34), downloader.progressSnapshot())
-
-        // 非终态不解除跟踪:下一拍继续在途,可反复回报
-        query.put(0L, DownloadStatus(DownloadManager.STATUS_RUNNING, 990L, 1_000L))
-        assertEquals(mapOf("webdav:42" to 99), downloader.progressSnapshot())
-    }
-
-    @Test
-    fun progress_bytes_over_total_clamps_to_99() = runTest {
-        val query = FakeStatusQuery()
-        val downloader = progressDownloader(query)
-        downloader.download(track("webdav"), "webdav:42")
-        // 真机 ROM 可能上报已下载字节 > 总字节:钳到 99,终态 100 只由 STATUS_SUCCESSFUL 给出
-        query.put(0L, DownloadStatus(DownloadManager.STATUS_RUNNING, 1_500L, 1_000L))
-
-        assertEquals(mapOf("webdav:42" to 99), downloader.progressSnapshot())
-    }
-
-    @Test
-    fun progress_unknown_total_reports_zero_without_crash() = runTest {
-        val query = FakeStatusQuery()
-        val downloader = progressDownloader(query)
-        downloader.download(track("webdav"), "k1") // downloadId = 0
-        downloader.download(track("webdav"), "k2") // downloadId = 1
-        query.put(0L, DownloadStatus(DownloadManager.STATUS_RUNNING, 100L, 0L))
-        query.put(1L, DownloadStatus(DownloadManager.STATUS_RUNNING, 100L, -1L))
-
-        // 总量未知(-1/0,真机 ROM 常见):报 0,除零不可能发生
-        assertEquals(mapOf("k1" to 0, "k2" to 0), downloader.progressSnapshot())
-    }
-
-    @Test
-    fun progress_successful_reports_100_exactly_once_then_untracks() = runTest {
-        val query = FakeStatusQuery()
-        val downloader = progressDownloader(query)
-        downloader.download(track("webdav"), "webdav:42")
-        query.put(0L, DownloadStatus(DownloadManager.STATUS_SUCCESSFUL, 1_000L, 1_000L))
-
-        assertEquals(mapOf("webdav:42" to 100), downloader.progressSnapshot())
-
-        // 终态恰好上报一次:已解除跟踪,第二次为空且走快路径零查询
-        val queriesAfterFirst = query.queries.size
-        assertTrue(downloader.progressSnapshot().isEmpty())
-        assertEquals(queriesAfterFirst, query.queries.size)
-    }
-
-    @Test
-    fun progress_failed_reports_minus1_exactly_once_then_untracks() = runTest {
-        val query = FakeStatusQuery()
-        val downloader = progressDownloader(query)
-        downloader.download(track("webdav"), "webdav:42")
-        query.put(0L, DownloadStatus(DownloadManager.STATUS_FAILED, 100L, 1_000L))
-
-        assertEquals(mapOf("webdav:42" to -1), downloader.progressSnapshot())
-
-        val queriesAfterFirst = query.queries.size
-        assertTrue(downloader.progressSnapshot().isEmpty())
-        assertEquals(queriesAfterFirst, query.queries.size)
-    }
-
-    @Test
-    fun progress_query_throw_for_one_id_skips_only_that_id() = runTest {
-        source.downloadUrl = "https://dl.example.com/42.mp3"
-        // 注入「id 0 必抛、其余正常回报」的查询假体(单任务异常不得炸整轮轮询)
-        val downloader = TrackDownloader(
-            context = context,
-            manager = manager,
-            authHeaderFor = webDavAuth,
-            registry = registry,
-            queryStatusOrNull = { id ->
-                if (id == 0L) throw IllegalStateException("ROM 查询炸了")
-                DownloadStatus(DownloadManager.STATUS_RUNNING, 500L, 1_000L)
-            },
-        )
-        downloader.download(track("webdav"), "k1") // downloadId = 0(该任务查询必抛)
-        downloader.download(track("webdav"), "k2") // downloadId = 1
-
-        assertEquals(mapOf("k2" to 50), downloader.progressSnapshot())
-    }
-
-    @Test
-    fun progress_cursor_empty_within_grace_skips_without_false_failure() = runTest {
-        val query = FakeStatusQuery() // 恒查不到 = 游标空
-        var now = 1_000L
-        val downloader = TrackDownloader(
-            context = context,
-            manager = manager,
-            authHeaderFor = webDavAuth,
-            registry = registry,
-            queryStatusOrNull = { query(it) },
-            nowMs = { now },
-        )
-        source.downloadUrl = "https://dl.example.com/42.mp3"
-        downloader.download(track("webdav"), "webdav:42")
-        now = 10_999L // 入队后 10s 内:宽限期
-
-        assertTrue(downloader.progressSnapshot().isEmpty())
-        assertTrue(query.queries.isNotEmpty()) // 查了,但宽限期内不误报失败
-    }
-
-    @Test
-    fun progress_cursor_empty_after_grace_reports_failed_once() = runTest {
-        val query = FakeStatusQuery() // 恒查不到 = 游标空(任务被系统清除等)
-        var now = 1_000L
-        val downloader = TrackDownloader(
-            context = context,
-            manager = manager,
-            authHeaderFor = webDavAuth,
-            registry = registry,
-            queryStatusOrNull = { query(it) },
-            nowMs = { now },
-        )
-        source.downloadUrl = "https://dl.example.com/42.mp3"
-        downloader.download(track("webdav"), "webdav:42")
-        now = 11_000L // 恰好满 10s:宽限期已过
-
-        assertEquals(mapOf("webdav:42" to -1), downloader.progressSnapshot())
-
-        // 一次性上报后解除跟踪:第二次空且零查询
-        val queriesAfterFirst = query.queries.size
-        assertTrue(downloader.progressSnapshot().isEmpty())
-        assertEquals(queriesAfterFirst, query.queries.size)
-    }
-
-    @Test
-    fun download_without_progress_key_is_never_tracked() = runTest {
-        val query = FakeStatusQuery()
-        val downloader = progressDownloader(query)
-        downloader.download(track("webdav")) // 无进度键:历史调用形态
-        query.put(0L, DownloadStatus(DownloadManager.STATUS_RUNNING, 500L, 1_000L))
-
-        assertTrue(downloader.progressSnapshot().isEmpty())
-        assertTrue(query.queries.isEmpty()) // 快路径:零查询
-    }
-
-    @Test
-    fun progress_snapshot_without_tracked_downloads_queries_nothing() = runTest {
-        val query = FakeStatusQuery()
-        val downloader = progressDownloader(query)
-
-        assertTrue(downloader.progressSnapshot().isEmpty())
-        assertTrue(query.queries.isEmpty()) // 快路径:空闲零开销
-    }
-
-    // ---------- 已下载登记(pending / 完成双路登记 / 对账补录) ----------
 
     /** 在应用私有目录造一个真实存在的文件(downloadedKeys 存在性校验用)。 */
     private fun realFile(name: String): File =
@@ -487,187 +280,336 @@ class TrackDownloaderTest {
             writeText("x")
         }
 
+    // ---------- Result 路由 ----------
+
     @Test
-    fun download_with_key_writes_pending_record() = runTest {
+    fun resolve_failure_returns_failed_and_writes_no_pending() = runTest {
+        source.downloadError = SourceException("获取下载地址失败")
+
+        val result = downloader().download(track("webdav"), "webdav:42")
+
+        assertEquals(TrackDownloader.Result.FAILED, result)
+        assertTrue(registry.pendingRecords().isEmpty())
+    }
+
+    @Test
+    fun resolve_null_returns_not_allowed_and_writes_no_pending() = runTest {
+        source.downloadUrl = null
+
+        val result = downloader().download(track("webdav"), "webdav:42")
+
+        assertEquals(TrackDownloader.Result.NOT_ALLOWED, result)
+        assertTrue(registry.pendingRecords().isEmpty())
+    }
+
+    @Test
+    fun download_with_key_writes_pending_with_partial_path() = runTest {
         source.downloadUrl = "https://dl.example.com/42.mp3"
 
         downloader().download(track("webdav"), "webdav:42")
 
-        // pending 先于 download 返回落盘:进程死亡后可凭标题对账补录
-        assertEquals(mapOf("webdav:42" to "晴天"), registry.pendingRecords())
+        // pending 先于返回落盘:断点路径入档,进程死亡后凭它恢复暂停态
+        val record = registry.pendingRecords()["webdav:42"]
+        assertEquals("晴天", record?.title)
+        assertEquals(
+            downloader().partialFile("webdav:42").absolutePath,
+            record?.partialPath,
+        )
+    }
+
+    // ---------- 传输矩阵(评审 A1) ----------
+
+    @Test
+    @Config(sdk = [26])
+    fun partial_response_206_appends_at_offset() = runTest {
+        source.downloadUrl = "https://dl.example.com/partial206.mp3"
+        // 播种 100 字节断点("A"×100):模拟上一轮下载到 100 字节时被暂停
+        val transport = FakeTransport(FakeConnection(206, 3, ScriptedStream("BCD")))
+        val downloader = downloader(transport = transport)
+        downloader.partialFile("webdav:42").apply {
+            parentFile?.mkdirs()
+            writeText("A".repeat(100))
+        }
+
+        downloader.download(track("webdav"), "webdav:42")
+        awaitTerminal(downloader, "webdav:42", Phase.COMPLETED)
+
+        // Range 从断点起;206 = 续传命中 → 追加不截断
+        assertEquals(100L, transport.calls.single().rangeFrom)
+        assertEquals("A".repeat(100) + "BCD", finalPublicFile("partial206.mp3").readText())
     }
 
     @Test
-    fun download_without_key_writes_no_pending() = runTest {
+    @Config(sdk = [26])
+    fun plain_200_truncates_stale_partial_instead_of_appending() = runTest {
+        source.downloadUrl = "https://dl.example.com/plain200.mp3"
+        // 服务器忽略 Range(200):若续拼断点将损坏文件 —— 必须全量重下(评审 A1 腐坏守卫)
+        val transport = FakeTransport(FakeConnection(200, 3, ScriptedStream("BCD")))
+        val downloader = downloader(transport = transport)
+        downloader.partialFile("webdav:42").apply {
+            parentFile?.mkdirs()
+            writeText("A".repeat(100))
+        }
+
+        downloader.download(track("webdav"), "webdav:42")
+        awaitTerminal(downloader, "webdav:42", Phase.COMPLETED)
+
+        assertEquals(100L, transport.calls.single().rangeFrom) // 请求照发,服务器说了算
+        assertEquals("BCD", finalPublicFile("plain200.mp3").readText()) // 无 "A" 前缀 = 未续拼
+    }
+
+    @Test
+    fun short_read_fails_and_keeps_partial_for_retry() = runTest {
         source.downloadUrl = "https://dl.example.com/42.mp3"
-
-        downloader().download(track("webdav")) // 无进度键
-
-        assertTrue(registry.pendingRecords().isEmpty())
-    }
-
-    @Test
-    fun download_complete_broadcast_records_registry_entry() = runTest {
-        source.downloadUrl = "https://dav.example.com/music/%E6%99%B4%E5%A4%A9%20%E7%89%88.mp3"
-        val downloader = downloader()
+        val downloader = downloader(
+            transport = FakeTransport(FakeConnection(200, 1_000, ScriptedStream("A".repeat(100)))),
+        )
 
         downloader.download(track("webdav"), "webdav:42")
-        shadowOf(requestOf(0L)).setStatus(DownloadManager.STATUS_SUCCESSFUL)
-        context.sendBroadcast(completeIntent(0L))
-        shadowOf(Looper.getMainLooper()).idle()
+        awaitTerminal(downloader, "webdav:42", Phase.FAILED)
 
-        // 广播路(1/2):id→key 对账登记 key→path;MediaScanner 扫描行为不受影响
-        val path = downloader.localPathOf(0L)!!
-        File(path).parentFile?.mkdirs()
-        File(path).writeText("x")
-        assertEquals(setOf("webdav:42"), downloader.downloadedKeys())
-        assertTrue(
-            ShadowMediaScannerConnection.getSavedPaths().any {
-                it.endsWith("晴天 版.mp3") && it.contains("M_PLAYER")
-            },
-        )
+        // 短读(实收 100 < 应收 1000)= 传输不完整:FAILED,断点保留(⬇ 再点自动续传)
+        assertEquals(100L, downloader.partialFile("webdav:42").length())
+        assertEquals("晴天", registry.pendingRecords()["webdav:42"]?.title)
     }
 
     @Test
-    fun progress_successful_records_registry_and_broadcast_path_is_idempotent() = runTest {
+    fun exact_read_completes_and_consumes_terminal_exactly_once() = runTest {
         source.downloadUrl = "https://dl.example.com/42.mp3"
-        val query = FakeStatusQuery()
-        val downloader = TrackDownloader(
-            context = context,
-            manager = manager,
-            authHeaderFor = webDavAuth,
-            registry = registry,
-            queryStatusOrNull = { query(it) },
-        )
+        val transport = FakeTransport(FakeConnection(200, 6, ScriptedStream("ABCDEF")))
+        val downloader = downloader(transport)
+
         downloader.download(track("webdav"), "webdav:42")
-        // 注入查询与 shadow 双双置成功:注入假体驱动 100 上报,shadow 供 localPathOf 取真实路径
-        query.put(0L, DownloadStatus(DownloadManager.STATUS_SUCCESSFUL, 1_000L, 1_000L))
-        shadowOf(requestOf(0L)).setStatus(DownloadManager.STATUS_SUCCESSFUL)
 
-        assertEquals(mapOf("webdav:42" to 100), downloader.progressSnapshot())
-        val path = downloader.localPathOf(0L)!!
-        File(path).parentFile?.mkdirs()
-        File(path).writeText("x")
-        assertEquals(setOf("webdav:42"), downloader.downloadedKeys())
-
-        // 广播路冗余双写:record 幂等,登记仍是一条;扫描照常触发
-        context.sendBroadcast(completeIntent(0L))
-        shadowOf(Looper.getMainLooper()).idle()
-        assertEquals(setOf("webdav:42"), downloader.downloadedKeys())
-        assertTrue(ShadowMediaScannerConnection.getSavedPaths().isNotEmpty())
+        val terminal = awaitTerminal(downloader, "webdav:42", Phase.COMPLETED)
+        assertEquals(6L, terminal.bytesSoFar)
+        assertEquals(6L, terminal.bytesTotal)
+        // 终态恰好回报一次:已除名,之后快照为空
+        assertTrue(downloader.snapshot().isEmpty())
     }
 
     @Test
-    fun reconcile_unique_title_match_records_and_consumes_pending() = runTest {
-        val file = realFile("M_PLAYER/晴天.mp3")
-        val downloader = TrackDownloader(
-            context = context,
-            manager = manager,
-            authHeaderFor = webDavAuth,
-            registry = registry,
-            successfulTasksOrNull = { listOf("晴天" to file.absolutePath) },
-        )
-        registry.recordPending("k1", "晴天")
+    fun auth_header_passed_to_transport_only_for_configured_source() = runTest {
+        source.downloadUrl = "https://dl.example.com/42.mp3"
+        val transport = FakeTransport(FakeConnection(200, 3, ScriptedStream("BCD")))
+        val downloader = downloader(transport = transport)
 
-        downloader.reconcilePending()
-
-        // 唯一匹配:登记生效,pending 被消费(读+清空后未重录)
-        assertEquals(setOf("k1"), downloader.downloadedKeys())
-        assertTrue(registry.pendingRecords().isEmpty())
-    }
-
-    @Test
-    fun reconcile_duplicate_task_titles_are_skipped_conservatively() = runTest {
-        val file = realFile("M_PLAYER/晴天.mp3")
-        val downloader = TrackDownloader(
-            context = context,
-            manager = manager,
-            authHeaderFor = webDavAuth,
-            registry = registry,
-            // 两个成功任务同标题:归属歧义,错误打 ✓ 比漏打 ✓ 更糟 → 全部跳过
-            successfulTasksOrNull = {
-                listOf("晴天" to file.absolutePath, "晴天" to file.absolutePath)
-            },
-        )
-        registry.recordPending("k1", "晴天")
-
-        downloader.reconcilePending()
-
-        assertEquals(mapOf("k1" to "晴天"), registry.pendingRecords()) // 保留待下次
-        assertTrue(downloader.downloadedKeys().isEmpty())
-    }
-
-    @Test
-    fun reconcile_duplicate_pending_titles_are_skipped_conservatively() = runTest {
-        val file = realFile("M_PLAYER/晴天.mp3")
-        val downloader = TrackDownloader(
-            context = context,
-            manager = manager,
-            authHeaderFor = webDavAuth,
-            registry = registry,
-            successfulTasksOrNull = { listOf("晴天" to file.absolutePath) },
-        )
-        registry.recordPending("k1", "晴天")
-        registry.recordPending("k2", "晴天")
-
-        downloader.reconcilePending()
-
-        // 两条 pending 共享标题:无法断言 key↔任务 对应关系 → 全部保留、一条不登
-        assertEquals(mapOf("k1" to "晴天", "k2" to "晴天"), registry.pendingRecords())
-        assertTrue(downloader.downloadedKeys().isEmpty())
-    }
-
-    @Test
-    fun reconcile_no_matching_task_keeps_pending() = runTest {
-        val downloader = TrackDownloader(
-            context = context,
-            manager = manager,
-            authHeaderFor = webDavAuth,
-            registry = registry,
-            successfulTasksOrNull = { listOf("别的歌" to "/nonexistent/other.mp3") },
-        )
-        registry.recordPending("k1", "晴天")
-
-        downloader.reconcilePending()
-
-        // 无匹配(可能仍在下载/进程死亡前未完成):pending 原样保留
-        assertEquals(mapOf("k1" to "晴天"), registry.pendingRecords())
-        assertTrue(downloader.downloadedKeys().isEmpty())
-    }
-
-    // ---------- 取消在途下载 ----------
-
-    @Test
-    fun cancel_untracks_key_clears_pending_and_converges_unconditionally() = runTest {
-        val query = FakeStatusQuery()
-        val downloader = progressDownloader(query)
         downloader.download(track("webdav"), "webdav:42")
-        query.put(0L, DownloadStatus(DownloadManager.STATUS_RUNNING, 340L, 1_000L))
-        assertEquals(mapOf("webdav:42" to 34), downloader.progressSnapshot())
+        awaitTerminal(downloader, "webdav:42", Phase.COMPLETED)
+
+        // 仅配置鉴权的源携带 Basic 头
+        assertEquals(FAKE_BASIC, transport.calls.single().headers["Authorization"])
+    }
+
+    @Test
+    fun no_auth_header_for_source_without_credentials() = runTest {
+        val jamendo = FakeSource("jamendo", "Jamendo")
+        val jamendoManager = SourceManager(listOf(jamendo))
+        jamendo.downloadUrl = "https://dl.example.com/42.mp3"
+        val transport = FakeTransport(FakeConnection(200, 3, ScriptedStream("BCD")))
+        val downloader = TrackDownloader(context, jamendoManager, webDavAuth, registry, transport)
+
+        downloader.download(SourceTrack("jamendo", "42", "晴天"), "jamendo:42")
+        awaitTerminal(downloader, "jamendo:42", Phase.COMPLETED)
+
+        assertNull(transport.calls.single().headers["Authorization"])
+    }
+
+    // ---------- 暂停 / 取消(评审 A2) ----------
+
+    @Test
+    fun pause_midstream_saves_partial_flips_paused_and_breaks_connection() = runTest {
+        source.downloadUrl = "https://dl.example.com/42.mp3"
+        val transport = FakeTransport(
+            FakeConnection(200, 1_000, ScriptedStream("A".repeat(100), blockWhenDrained = true)),
+        )
+        val downloader = downloader(transport)
+        downloader.download(track("webdav"), "webdav:42")
+        awaitUntil { (downloader.snapshot()["webdav:42"]?.bytesSoFar ?: 0L) > 0 }
+
+        downloader.pause("webdav:42")
+
+        // 暂停生效:状态翻转 + 断点落盘 + pending 更新 + 连接被外部强断
+        awaitUntil { downloader.snapshot()["webdav:42"]?.phase == Phase.PAUSED }
+        assertEquals(100L, downloader.partialFile("webdav:42").length())
+        assertEquals("晴天", registry.pendingRecords()["webdav:42"]?.title)
+        assertTrue(transport.opened.single().closeCount.get() >= 1)
+
+        // 暂停态持久在快照(行尾持续显示 ▶),不随轮询消失
+        assertEquals(Phase.PAUSED, downloader.snapshot()["webdav:42"]?.phase)
+    }
+
+    @Test
+    fun pause_before_start_yields_paused_without_bytes() = runTest {
+        source.downloadUrl = "https://dl.example.com/42.mp3"
+        val transport = FakeTransport(
+            FakeConnection(200, 1_000, ScriptedStream(blockWhenDrained = true)),
+        )
+        val downloader = downloader(transport)
+        downloader.download(track("webdav"), "webdav:42")
+
+        // 排队中即暂停(意图先于启动):worker 入口检查标志,零字节直接转暂停
+        downloader.pause("webdav:42")
+        awaitUntil { downloader.snapshot()["webdav:42"]?.phase == Phase.PAUSED }
+
+        assertEquals(0L, downloader.snapshot()["webdav:42"]?.bytesSoFar)
+    }
+
+    @Test
+    fun cancel_midstream_deletes_partial_clears_pending_and_state() = runTest {
+        source.downloadUrl = "https://dl.example.com/42.mp3"
+        val transport = FakeTransport(
+            FakeConnection(200, 1_000, ScriptedStream("A".repeat(100), blockWhenDrained = true)),
+        )
+        val downloader = downloader(transport)
+        downloader.download(track("webdav"), "webdav:42")
+        awaitUntil { (downloader.snapshot()["webdav:42"]?.bytesSoFar ?: 0L) > 0 }
 
         downloader.cancel("webdav:42")
 
-        // 系统侧 remove + 无条件收敛:跟踪表清空 → 快照不再回报;pending 一并清掉
-        assertTrue(downloader.progressSnapshot().isEmpty())
+        // 取消收敛:断点删除 + pending 清除 + 状态除名 + 连接被外部强断
+        awaitUntil { downloader.snapshot().isEmpty() }
+        assertFalse(downloader.partialFile("webdav:42").exists())
+        assertTrue(registry.pendingRecords().isEmpty())
+        assertTrue(transport.opened.single().closeCount.get() >= 1)
+    }
+
+    @Test
+    fun cancel_paused_or_unknown_keys_converge_idempotently() = runTest {
+        source.downloadUrl = "https://dl.example.com/42.mp3"
+        val downloader = downloader()
+        downloader.partialFile("webdav:42").apply {
+            parentFile?.mkdirs()
+            writeText("A".repeat(50))
+        }
+        registry.recordPending("webdav:42", "晴天", downloader.partialFile("webdav:42").absolutePath)
+        downloader.cancel("webdav:42") // 暂停态键(无 worker):直接收敛
+
+        assertFalse(downloader.partialFile("webdav:42").exists())
         assertTrue(registry.pendingRecords().isEmpty())
 
-        // 无条件收敛:重复取消(反查不到 id)、从没入队过的键,均不崩且状态保持干净
+        // 未知键 / 重复取消:幂等不崩
         downloader.cancel("webdav:42")
         downloader.cancel("从没入队过的键")
-        assertTrue(downloader.progressSnapshot().isEmpty())
+        assertTrue(downloader.snapshot().isEmpty())
+    }
+
+    // ---------- 完成落盘(评审 A5,版本分支) ----------
+
+    @Test
+    @Config(sdk = [26])
+    fun completion_copies_into_public_music_on_legacy_storage() = runTest {
+        source.downloadUrl = "https://dl.example.com/copied26.mp3"
+        val scanned = mutableListOf<String>()
+        val downloader = downloader(
+            transport = FakeTransport(FakeConnection(200, 6, ScriptedStream("ABCDEF"))),
+            scan = { scanned += it.single() },
+        )
+
+        downloader.download(track("webdav"), "webdav:42")
+        awaitTerminal(downloader, "webdav:42", Phase.COMPLETED)
+
+        // <29:File API 直拷公共 Music/M_PLAYER,内容完整、断点已清、登记/扫描到位
+        val public = finalPublicFile("copied26.mp3")
+        assertTrue(public.exists())
+        assertEquals("ABCDEF", public.readText())
+        assertEquals(public.absolutePath, registry.pathOf("webdav:42"))
+        assertEquals(listOf(public.absolutePath), scanned)
+        assertFalse(downloader.partialFile("webdav:42").exists())
         assertTrue(registry.pendingRecords().isEmpty())
     }
 
     @Test
-    fun cancel_removes_task_from_system_download_manager() = runTest {
-        source.downloadUrl = "https://dl.example.com/42.mp3"
+    @Config(sdk = [34])
+    fun completion_via_mediastore_insert_on_scoped_storage() = runTest {
+        // 显式 sdk>=29(项目默认 Robolectric sdk=26,会走 File 分支):强制分区存储 MediaStore 路径
+        source.downloadUrl = "https://dl.example.com/scoped34.mp3"
+        val scanned = mutableListOf<String>()
+        val downloader = downloader(
+            transport = FakeTransport(FakeConnection(200, 6, ScriptedStream("ABCDEF"))),
+            scan = { scanned += it.single() },
+        )
+
+        downloader.download(track("webdav"), "webdav:42")
+        awaitTerminal(downloader, "webdav:42", Phase.COMPLETED)
+
+        // >=29:MediaStore 插入(RELATIVE_PATH = Music/M_PLAYER)→ 输出流收到全量字节 → 回查 DATA 登记
+        val expectedPath = "Music/M_PLAYER/scoped34.mp3"
+        assertEquals(expectedPath, fakeMedia.rows[1L])
+        assertEquals("ABCDEF", mediaStream.toString("UTF-8"))
+        assertEquals(expectedPath, registry.pathOf("webdav:42"))
+        assertEquals(listOf(expectedPath), scanned)
+        assertFalse(downloader.partialFile("webdav:42").exists())
+        assertTrue(registry.pendingRecords().isEmpty())
+    }
+
+    @Test
+    @Config(sdk = [26])
+    fun filename_conflict_gets_numeric_suffix_and_never_overwrites() = runTest {
+        source.downloadUrl = "https://dl.example.com/%E6%99%B4%E5%A4%A9.mp3"
+        val existing = finalPublicFile("晴天.mp3").apply {
+            parentFile?.mkdirs()
+            writeText("原始内容,不许覆盖")
+        }
+        val downloader = downloader(
+            transport = FakeTransport(FakeConnection(200, 6, ScriptedStream("ABCDEF"))),
+        )
+
+        downloader.download(track("webdav"), "webdav:42")
+        awaitTerminal(downloader, "webdav:42", Phase.COMPLETED)
+
+        // 同名不覆盖(原 DownloadManager 行为):新文件加 -1 后缀,原文件原样
+        val renamed = finalPublicFile("晴天-1.mp3")
+        assertTrue(renamed.exists())
+        assertEquals("ABCDEF", renamed.readText())
+        assertEquals("原始内容,不许覆盖", existing.readText())
+        assertEquals(renamed.absolutePath, registry.pathOf("webdav:42"))
+    }
+
+    // ---------- 断点恢复 ----------
+
+    @Test
+    fun restore_marks_paused_when_partial_exists() = runTest {
         val downloader = downloader()
-        downloader.download(track("webdav"), "webdav:42") // downloadId = 0
+        val partial = downloader.partialFile("k1").apply {
+            parentFile?.mkdirs()
+            writeText("A".repeat(10))
+        }
+        registry.recordPending("k1", "晴天", partial.absolutePath)
 
-        downloader.cancel("webdav:42")
+        downloader.restoreInterrupted()
 
-        // 系统侧任务已移除:再查本地路径取不到(任务行已删)
-        assertNull(downloader.localPathOf(0L))
+        // 断点在 → 恢复为暂停态(行尾 ▶;不自动续传,等用户点按)
+        val state = downloader.snapshot()["k1"]
+        assertEquals(Phase.PAUSED, state?.phase)
+        assertEquals(10L, state?.bytesSoFar)
+        assertEquals("晴天", registry.pendingRecords()["k1"]?.title)
+    }
+
+    @Test
+    fun restore_clears_pending_when_partial_missing() = runTest {
+        val downloader = downloader()
+        registry.recordPending("k1", "晴天", "/no/such/partial.bin")
+
+        downloader.restoreInterrupted()
+
+        // 断点已不在(用户清理):清 pending,该键回 ⬇ 可重下
+        assertTrue(registry.pendingRecords().isEmpty())
+        assertTrue(downloader.snapshot().isEmpty())
+    }
+
+    @Test
+    fun restore_tolerates_v1_pending_json_without_partial_path() = runTest {
+        val downloader = downloader()
+        context.getSharedPreferences("download_registry", Context.MODE_PRIVATE)
+            .edit()
+            .putString("pending", """{"k1":"晴天"}""") // v1 旧形态:无 partialPath
+            .apply()
+
+        downloader.restoreInterrupted() // 容忍不崩:旧记录已被登记表层优雅丢弃
+
+        assertTrue(registry.pendingRecords().isEmpty())
+        assertTrue(downloader.snapshot().isEmpty())
     }
 
     // ---------- 删除已下载(三级阶梯) ----------
@@ -675,18 +617,17 @@ class TrackDownloaderTest {
     @Test
     fun delete_existing_file_deletes_file_registry_and_mediastore_row() = runTest {
         val file = realFile("M_PLAYER/晴天.mp3")
-        val fake = FakeMediaStoreProvider()
-        ShadowContentResolver.registerProviderInternal("media", fake)
-        fake.insert(file.absolutePath) // 媒体库已索引该文件(直删后旧行要清)
+        fakeMedia.insert(file.absolutePath) // 媒体库已索引该文件(直删后旧行要清)
         registry.record("k1", file.absolutePath)
+        val downloader = downloader()
 
-        val deleted = downloader().deleteDownloaded("k1")
+        val deleted = downloader.deleteDownloaded("k1")
 
         // 阶梯 1:文件在 → 直删成功 → 清登记 + 尽力清媒体库旧行
         assertTrue(deleted)
         assertFalse(file.exists())
         assertNull(registry.pathOf("k1"))
-        assertTrue(fake.rows.isEmpty())
+        assertTrue(fakeMedia.rows.isEmpty())
     }
 
     @Test
@@ -710,17 +651,30 @@ class TrackDownloaderTest {
             mkdirs()
             File(this, "child.txt").writeText("x")
         }
-        val fake = FakeMediaStoreProvider()
-        ShadowContentResolver.registerProviderInternal("media", fake)
-        fake.insert(dir.absolutePath)
+        fakeMedia.insert(dir.absolutePath)
         registry.record("k1", dir.absolutePath)
+        val downloader = downloader()
 
-        val deleted = downloader().deleteDownloaded("k1")
+        val deleted = downloader.deleteDownloaded("k1")
 
         // 回退删除成功:登记清掉(目录本体由假体管理,不触真文件系统)
         assertTrue(deleted)
         assertNull(registry.pathOf("k1"))
-        assertTrue(fake.rows.isEmpty())
+        assertTrue(fakeMedia.rows.isEmpty())
+    }
+
+    @Test
+    fun delete_downloaded_also_removes_partial_file() = runTest {
+        val downloader = downloader()
+        val partial = downloader.partialFile("k1").apply {
+            parentFile?.mkdirs()
+            writeText("A".repeat(10))
+        }
+
+        assertTrue(downloader.deleteDownloaded("k1")) // 阶梯 1(无登记):纯清理
+
+        // 断点文件一并删除(设计要求):取消残留的半截文件不得占空间
+        assertFalse(partial.exists())
     }
 
     // ---------- DownloadFileName ----------
@@ -754,7 +708,21 @@ class TrackDownloaderTest {
         )
     }
 
+    // ---------- 私有工具 ----------
+
+    /** 公共落点目录:Music/M_PLAYER(<29 分支真实落盘;>=29 由假体派生 DATA,不触真文件系统)。 */
+    private fun finalPublicDir(): File = File(
+        Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC),
+        "M_PLAYER",
+    )
+
+    /** 公共落点:Music/M_PLAYER/<name>(<29 分支的真实文件;>=29 由假体派生路径,不触真文件系统)。 */
+    private fun finalPublicFile(name: String): File = File(finalPublicDir(), name)
+
     private companion object {
         const val FAKE_BASIC = "Basic ZmFrZTpzZWNyZXQ="
+
+        /** 假体首个插入行的确定性 URI(fake provider 的 nextId 从 1 起)。 */
+        val FIRST_INSERT_URI: Uri = Uri.parse("content://media/external/audio/media/1")
     }
 }

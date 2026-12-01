@@ -2,6 +2,8 @@ package com.mplayer.local.ui.online
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.mplayer.local.data.download.DownloadState
+import com.mplayer.local.data.download.Phase
 import com.mplayer.local.data.download.TrackDownloader
 import com.mplayer.local.data.source.BrowsableSource
 import com.mplayer.local.data.source.SearchableSource
@@ -22,30 +24,35 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * 双击确认武装目标(取消/删除共用):行尾第一次点击只「武装」不执行,
- * 3 秒内(VM 构造参数可注入)第二击同目标才真正执行;超时自动解除武装。
- * 两动作互斥由行状态天然保证(一行要么在下载中要么已下载),单一武装字段即可。
+ * 双击确认武装目标(删除专用;取消已由「直按即暂停」取代):行尾 ✓ 第一次点击只「武装」不执行,
+ * 3 秒内(VM 构造参数可注入)第二击同目标才真正执行;超时自动解除。
+ * 后续版本将改为长按删除,届时本机制退役。
  */
 data class ArmedConfirm(
-    val action: Action,
     val key: String,
 )
 
-/** 双击确认的动作类型:取消在途下载 / 删除已下载文件。 */
-enum class Action { CANCEL, DELETE }
+/**
+ * 行尾下载条目的 UI 形态:[percent] = 0..99 展示百分比(总量未知报 0),
+ * [paused] = 暂停态(行尾 ▶,点按断点续传;false = 下载中 ⏸)。
+ */
+data class DownloadUi(
+    val percent: Int,
+    val paused: Boolean,
+)
 
 /**
- * 在线 Tab UI 状态(M3 Task 8):
+ * 在线 Tab UI 状态(M3 Task 8,Round A 引擎重做):
  * - [browsePath] 非空 = WebDAV 浏览模式当前路径("" = 根目录),null = 搜索模式;
  * - [toast] 单次提示(下载结果等),UI 展示后经 [OnlineViewModel.consumeToast] 置空;
  * - [errorMessage] 中文错误(搜索/浏览失败),UI 一行文本展示;
- * - [downloadProgress] 在途下载进度表:key = 进度键(搜索模式 `sourceId:trackId`,
- *   浏览模式 entry.path),值 0..100 = 展示百分比,-1 = 一次性失败信号
- *   (由 [OnlineViewModel.refreshProgress] 消费:移除键 + toast,从不入库展示);
- * - [downloadedKeys] 已下载登记键集(持久登记表,init 装载 + 100 合并同步):
- *   行尾三态「✓ 已下载」与防重复下载守卫用;
- * - [armedConfirm] 双击确认武装目标(取消/删除,3 秒超时自动解除):
- *   行尾第一次点击只武装并提示「再点一次」,第二击才真正执行,防误触。
+ * - [downloadItems] 在途下载条目表:key = 进度键(搜索模式 `sourceId:trackId`,
+ *   浏览模式 entry.path),值 = 行尾百分比与暂停态;终态(完成/失败)由
+ *   [OnlineViewModel.refreshProgress] 消费:移除条目 + toast,从不入库展示;
+ * - [downloadedKeys] 已下载登记键集(持久登记表,init 装载 + 完成合并同步):
+ *   行尾「✓ 已下载」与防重复下载守卫用;
+ * - [armedConfirm] 双击确认武装目标(删除,3 秒超时自动解除):✓ 第一次点击只武装并提示
+ *   「再点一次」,第二击才真正执行,防误触。
  */
 data class OnlineUiState(
     val sourceIds: List<String> = emptyList(),
@@ -59,13 +66,13 @@ data class OnlineUiState(
     val entries: List<SourceEntry> = emptyList(),
     val errorMessage: String? = null,
     val toast: String? = null,
-    val downloadProgress: Map<String, Int> = emptyMap(),
+    val downloadItems: Map<String, DownloadUi> = emptyMap(),
     val downloadedKeys: Set<String> = emptySet(),
     val armedConfirm: ArmedConfirm? = null,
 )
 
 /**
- * 在线 Tab VM(M3 Task 8):
+ * 在线 Tab VM(M3 Task 8,Round A 引擎重做):
  * - 三源选择:仅浏览源(WebDAV)→ 浏览模式(browsePath="" 根目录,自动 browse);
  *   可搜索源(Jamendo/自定义)→ 搜索模式(清结果);
  * - 搜索 page 0 起步,[loadMore] page+1 **追加**;失败 errorMessage 中文
@@ -73,12 +80,15 @@ data class OnlineUiState(
  * - 浏览:[openEntry] 目录下钻 / 文件播放;[browseUp] 栈回退,根再退回浏览初始态;
  * - 播放:[playAt] 整页结果入队从 index 起播;浏览文件**只播点击的那一个**
  *   (单曲入队替换:M3 v1 简化,不做整目录批量入队 —— YAGNI,需要时再扩展);
- * - 下载:[downloadAt] 经 Dispatchers.IO 调注入的 download(TrackDownloader 为阻塞 IO),
- *   结果以 [OnlineUiState.toast] 单次提示;STARTED 时以进度键登记 [OnlineUiState.downloadProgress] → 0,
- *   [refreshProgress] 每秒轮询系统下载器刷新百分比,终态消费为「下载完成/下载失败」toast;
- *   行尾三态(⬇ 未下载 → 百分比 下载中 → ✓ 已下载),已下载键经 [downloadAt] 守卫防重复下载;
- * - 取消/删除(双击确认):[cancelTap]/[downloadedTap] 第一击武装 [ArmedConfirm] 并提示,
- *   第二击经 IO 执行注入的 cancelDownload/deleteDownloaded,3 秒不点自动解除([confirmTimeoutMs] 可注入)。
+ * - 下载:[downloadAt] 经 Dispatchers.IO 调注入的 download(App 内下载器 resolve 为阻塞 IO),
+ *   结果以 [OnlineUiState.toast] 单次提示;STARTED 时以进度键登记 [OnlineUiState.downloadItems]
+ *   → 0%,[refreshProgress] 每秒轮询下载器快照刷新百分比与暂停态,终态消费为
+ *   「下载完成/下载失败」toast;行尾多态(⬇ → 百分比+⏸ → ▶ 暂停 → ✓),已下载键经
+ *   [downloadAt] 守卫防重复下载;失败键回 ⬇ 后再点 = 断点续传(下载器行为,VM 无感);
+ * - 暂停/续传:[pauseTap] 直按即暂停(无双击确认,只提交意图,行尾翻转由轮询合并);
+ *   [resumeTap] 仅对暂停行生效,曲目解析同 [downloadAt];
+ * - 删除(双击确认,直到后续版本改长按):[downloadedTap] 第一击武装 [ArmedConfirm] 并提示,
+ *   第二击经 IO 执行注入的 deleteDownloaded,3 秒不点自动解除([confirmTimeoutMs] 可注入)。
  *
  * 依赖全部以 lambda/对象注入:UI 线程只读写状态,网络在 IO 协程。
  */
@@ -86,14 +96,14 @@ class OnlineViewModel(
     private val manager: SourceManager,
     private val playSource: (List<SourceTrack>, Int) -> Unit,
     private val download: suspend (SourceTrack, String?) -> TrackDownloader.Result,
-    /** 进度快照注入点:默认空表(历史调用方/测试零接入时零开销)。 */
-    private val progress: () -> Map<String, Int> = { emptyMap() },
+    /** 下载器快照注入点(每秒轮询):默认空表(历史调用方/测试零接入时零开销)。 */
+    private val snapshot: () -> Map<String, DownloadState> = { emptyMap() },
     /** 已下载登记键注入点:默认空集(零接入时行尾恒 ⬇)。 */
     private val downloadedKeys: () -> Set<String> = { emptySet() },
-    /** 对账补录注入点(进程死亡期完成的下载):默认空操作。 */
-    private val reconcileDownloads: suspend () -> Unit = {},
-    /** 取消在途下载注入点(按进度键,阻塞 IO,调用方已切 IO):默认空操作。 */
-    private val cancelDownload: (String) -> Unit = {},
+    /** 断点恢复注入点(进程死亡中断的下载恢复为暂停态):默认空操作。 */
+    private val restoreInterrupted: () -> Unit = {},
+    /** 暂停下载注入点(按进度键,只提交意图):默认空操作。 */
+    private val pauseDownload: (String) -> Unit = {},
     /** 删除已下载注入点(按进度键,返回是否成功):默认恒失败(✓ 保留)。 */
     private val deleteDownloaded: (String) -> Boolean = { false },
     /** 双击确认武装有效期(单测注入):超时自动解除武装。 */
@@ -113,12 +123,12 @@ class OnlineViewModel(
     private var browseJob: Job? = null
 
     init {
-        // 已下载登记装载:先对账补录(进程死亡期间完成的下载按标题尽力匹配),再读登记表;
+        // 已下载登记装载:先恢复断点(进程死亡中断的下载登记为暂停态,行尾显示 ▶),再读登记表;
         // 登记表是纯增强 —— 任何异常静默吞掉,行尾退回「未下载」态,绝不影响在线页可用性
         viewModelScope.launch {
             try {
                 withContext(Dispatchers.IO) {
-                    reconcileDownloads()
+                    restoreInterrupted()
                     val keys = downloadedKeys()
                     _state.update { it.copy(downloadedKeys = keys) }
                 }
@@ -257,18 +267,13 @@ class OnlineViewModel(
      *
      * 进度键:搜索模式 = [downloadKeyOf](sourceId:trackId);浏览模式 = entry.path ——
      * 浏览模式仅 WebDAV,同一源内 path 唯一对应一个文件,直接作键即可对账与去重。
-     * 守卫:键已下载(✓)或在途(百分比在表)→ no-op,不重复入队浪费空间(✓ 本就不可点,双保险)。
+     * 守卫:键已下载(✓)或在途(条目在表)→ no-op,不重复入队浪费空间(✓ 本就不可点,双保险)。
+     * 失败/暂停键回 ⬇ 后此处即入口:下载器见断点在 → 自动从断点续传,VM 无需区分。
      */
     fun downloadAt(index: Int) {
-        val s = _state.value
-        val entry = s.entries.getOrNull(index)
-        val track = when {
-            s.browsePath != null -> entryToTrack(entry) ?: return
-
-            else -> s.results.getOrNull(index)
-        } ?: return
-        val key = if (s.browsePath != null) entry?.path ?: return else downloadKeyOf(track)
-        if (key in s.downloadedKeys || s.downloadProgress.containsKey(key)) return
+        val track = resolveTrackAt(index) ?: return
+        val key = resolveKeyAt(index, track) ?: return
+        if (key in _state.value.downloadedKeys || _state.value.downloadItems.containsKey(key)) return
         viewModelScope.launch(Dispatchers.IO) {
             val result = try {
                 download(track, key)
@@ -279,7 +284,7 @@ class OnlineViewModel(
                 TrackDownloader.Result.FAILED
             }
             // 原子合并(进度合并不用 .value 读改写,防与轮询合并并发丢更新):
-            // STARTED 登记 key → 0;NOT_ALLOWED/FAILED 不登记(无进度条目,仅 toast)
+            // STARTED 登记 key → 0%(下载中);NOT_ALLOWED/FAILED 不登记(无条目,仅 toast)
             _state.update { st ->
                 st.copy(
                     toast = when (result) {
@@ -287,10 +292,10 @@ class OnlineViewModel(
                         TrackDownloader.Result.NOT_ALLOWED -> TOAST_NOT_ALLOWED
                         TrackDownloader.Result.FAILED -> TOAST_FAILED
                     },
-                    downloadProgress = if (result == TrackDownloader.Result.STARTED) {
-                        st.downloadProgress + (key to 0)
+                    downloadItems = if (result == TrackDownloader.Result.STARTED) {
+                        st.downloadItems + (key to DownloadUi(percent = 0, paused = false))
                     } else {
-                        st.downloadProgress
+                        st.downloadItems
                     },
                 )
             }
@@ -298,51 +303,74 @@ class OnlineViewModel(
     }
 
     /**
-     * 行尾「百分比(下载中)」点击 —— 取消下载,双击确认:
-     * - 守卫:键不在 [OnlineUiState.downloadProgress] = 行不在下载中 → no-op;
-     * - 第一击:武装 [ArmedConfirm]`(CANCEL, key)` + toast「再点一次取消下载」,
-     *   [confirmTimeoutMs] 内不点自动解除(比对后清除,期间已换目标/已执行则不动);
-     * - 第二击:立即解除武装,IO 执行注入的 cancelDownload 后**无条件**把该键撤出
-     *   downloadProgress + toast「已取消下载」—— 取消动作抛异常也照清
-     *   (取消必须收敛,陈旧百分比行绝不允许卡死不可取消)。
+     * 行尾「百分比 + ⏸(下载中)」点击 —— 暂停下载,**直按即暂停**(引擎支持,无双击确认):
+     * - 守卫:键不在 [OnlineUiState.downloadItems](不在下载中)或已暂停(行尾是 ▶)→ no-op;
+     * - 动作:调注入的 pauseDownload 提交意图,行尾状态翻转由轮询合并完成 ——
+     *   下载器是唯一状态写者,本方法不直写状态。
      */
-    fun cancelTap(key: String) {
-        if (key !in _state.value.downloadProgress) return // 行不在下载中:no-op
-        val armed = ArmedConfirm(Action.CANCEL, key)
-        if (_state.value.armedConfirm == armed) {
-            _state.update { it.copy(armedConfirm = null) } // 先解除武装,防超时协程误触
-            viewModelScope.launch(Dispatchers.IO) {
-                try {
-                    cancelDownload(key)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    // 吞:取消必须无条件收敛,注入实现抛异常也不能让行尾百分比卡死
-                }
-                _state.update { st ->
-                    st.copy(
-                        downloadProgress = st.downloadProgress - key,
-                        toast = TOAST_CANCELLED,
-                    )
-                }
-            }
-        } else {
-            _state.update { it.copy(armedConfirm = armed, toast = TOAST_ARM_CANCEL) }
-            armTimeoutTask(armed)
-        }
+    fun pauseTap(key: String) {
+        val item = _state.value.downloadItems[key] ?: return // 不在下载中:no-op
+        if (item.paused) return // 已暂停(行尾是 ▶):暂停语义 no-op
+        pauseDownload(key)
     }
 
     /**
-     * 行尾「✓(已下载)」点击 —— 删除文件,双击确认(语义同 [cancelTap]):
+     * 行尾「▶ + 冻结百分比(暂停)」点击 —— 断点续传:曲目解析同 [downloadAt](搜索模式取
+     * results、浏览模式取文件条目),守卫:该键在 [OnlineUiState.downloadItems] 中必须处于
+     * 暂停态 → 经 IO 调注入的 download(下载器从断点续传,直链重新解析取新 URL 亦可)。
+     * NOT_ALLOWED/FAILED 沿用既有 toast;行尾翻转由轮询合并完成(本方法不直写状态)。
+     */
+    fun resumeTap(index: Int) {
+        val track = resolveTrackAt(index) ?: return
+        val key = resolveKeyAt(index, track) ?: return
+        if (_state.value.downloadItems[key]?.paused != true) return // 守卫:仅暂停行可恢复
+        viewModelScope.launch(Dispatchers.IO) {
+            val result = try {
+                download(track, key)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                TrackDownloader.Result.FAILED
+            }
+            _state.update { st ->
+                st.copy(
+                    toast = when (result) {
+                        TrackDownloader.Result.STARTED -> TOAST_STARTED
+                        TrackDownloader.Result.NOT_ALLOWED -> TOAST_NOT_ALLOWED
+                        TrackDownloader.Result.FAILED -> TOAST_FAILED
+                    },
+                )
+            }
+        }
+    }
+
+    /** index → 曲目(搜索模式取 results;浏览模式取文件条目转 WebDAV 直链曲),越界/非法 null。 */
+    private fun resolveTrackAt(index: Int): SourceTrack? {
+        val s = _state.value
+        val entry = s.entries.getOrNull(index)
+        return when {
+            s.browsePath != null -> entryToTrack(entry) ?: return null
+            else -> s.results.getOrNull(index)
+        }
+    }
+
+    /** index → 进度键(搜索模式 `sourceId:trackId`;浏览模式 entry.path)。 */
+    private fun resolveKeyAt(index: Int, track: SourceTrack): String? {
+        val s = _state.value
+        return if (s.browsePath != null) s.entries.getOrNull(index)?.path else downloadKeyOf(track)
+    }
+
+    /**
+     * 行尾「✓(已下载)」点击 —— 删除文件,双击确认(直到后续版本改长按):
      * - 守卫:键不在 [OnlineUiState.downloadedKeys] = 行未下载 → no-op;
-     * - 第一击:武装 (DELETE, key) + toast「再点一次删除文件」+ 超时自动解除;
+     * - 第一击:武装 [ArmedConfirm](key) + toast「再点一次删除文件」+ 超时自动解除;
      * - 第二击:解除武装后 IO 执行注入的 deleteDownloaded —— 成功 → 撤 ✓ + toast「已删除」;
      *   失败/抛异常 → toast「删除失败」且 **✓ 保留**(登记与文件现状一致,可再点重试或
      *   走系统文件管理器);无论成败武装均已解除。
      */
     fun downloadedTap(key: String) {
         if (key !in _state.value.downloadedKeys) return // 行未下载:no-op
-        val armed = ArmedConfirm(Action.DELETE, key)
+        val armed = ArmedConfirm(key)
         if (_state.value.armedConfirm == armed) {
             _state.update { it.copy(armedConfirm = null) }
             viewModelScope.launch(Dispatchers.IO) {
@@ -375,40 +403,47 @@ class OnlineViewModel(
     }
 
     /**
-     * 轮询系统下载器进度并合并进 [OnlineUiState.downloadProgress](在线页 ticker 每秒调用)。
+     * 轮询下载器快照并合并进 [OnlineUiState.downloadItems](在线页 ticker 每秒调用)。
      *
      * 时序契约:UI ticker 顺序 await 本方法(每次完成才发起下一次),不存在重入,
      * 无需重入守卫;**不要从多处调用**本方法。
      *
-     * 合并规则(-1/100 为一次性信号,消费即移除键,从不入库展示):
-     * - 快照值 -1 → 移除键 + toast「下载失败」;100 → 移除键 + toast「下载完成」,
-     *   并把该键并入 [OnlineUiState.downloadedKeys](登记表已由下载器在回报 100 前记录);
-     * - 其余值(0..99)→ 刷新该键;快照缺失的键(宽限期内系统查询尚不可见)保留现值防闪烁;
-     * - 快照与现表全空 → 直接返回,不触发状态写入。
+     * 合并规则(终态一次性消费,消费即移除条目,从不入库展示):
+     * - QUEUED/DOWNLOADING → 刷新百分比(总量未知报 0)、paused = false;
+     *   PAUSED → 百分比冻结 + paused = true(行尾 ▶);
+     * - COMPLETED → 移除条目 + toast「下载完成」+ 该键并入 [OnlineUiState.downloadedKeys]
+     *   (登记表已由下载器在完成时同步记录);FAILED → 移除条目 + toast「下载失败」
+     *   (断点保留:行尾回 ⬇,再点 ⬇ 即断点续传);
+     * - 快照缺失的键(时序窗口)保留现值防闪烁;快照与现表全空 → 直接返回,不触发状态写入。
      *
-     * 线程:DownloadManager.query 是 binder 调用,查询段固定切 Dispatchers.IO(卡顿/ANR 防御)。
-     * 无变化合并无需手写变更检测:StateFlow 对相等的 data class 值自动去重,不触发多余重组。
+     * 线程:下载器快照遍历在 IO(VM 已包 Dispatchers.IO);无变化合并无需手写变更检测:
+     * StateFlow 对相等的 data class 值自动去重,不触发多余重组。
      */
     suspend fun refreshProgress() {
-        val snap = withContext(Dispatchers.IO) { progress() }
-        if (snap.isEmpty() && _state.value.downloadProgress.isEmpty()) return
+        val snap = withContext(Dispatchers.IO) { snapshot() }
+        if (snap.isEmpty() && _state.value.downloadItems.isEmpty()) return
         _state.update { s ->
             var failed = false
             var done = false
-            val completed = mutableSetOf<String>() // 本拍走到 100 的键,同步并入已下载登记
-            val merged = LinkedHashMap<String, Int>(s.downloadProgress.size)
-            for ((key, old) in s.downloadProgress) {
+            val completed = mutableSetOf<String>() // 本拍走完的键,同步并入已下载登记
+            val merged = LinkedHashMap<String, DownloadUi>(s.downloadItems.size)
+            for ((key, old) in s.downloadItems) {
                 when (val fresh = snap[key]) {
-                    PROGRESS_FAILED -> failed = true // -1:一次性失败信号,移除 + toast
+                    null -> merged[key] = old // 快照缺失:保留现值(时序窗口)
 
-                    PROGRESS_DONE -> {
-                        done = true // 100:一次性完成信号,移除 + toast + ✓
-                        completed += key
+                    else -> when (fresh.phase) {
+                        Phase.COMPLETED -> {
+                            done = true
+                            completed += key
+                        }
+
+                        Phase.FAILED -> failed = true
+
+                        Phase.PAUSED -> merged[key] = DownloadUi(percentOf(fresh), paused = true)
+
+                        Phase.QUEUED, Phase.DOWNLOADING ->
+                            merged[key] = DownloadUi(percentOf(fresh), paused = false)
                     }
-
-                    null -> merged[key] = old // 快照缺失:保留现值(宽限期/时序窗口)
-
-                    else -> merged[key] = fresh
                 }
             }
             // 同一拍多任务终态:失败优先提示;无终态则保留在展示中的 toast 不打断
@@ -418,12 +453,20 @@ class OnlineViewModel(
                 else -> s.toast
             }
             s.copy(
-                downloadProgress = merged,
+                downloadItems = merged,
                 toast = toast,
                 downloadedKeys = s.downloadedKeys + completed,
             )
         }
     }
+
+    /** 百分比:总量未知(≤0)报 0;否则字节比 clamp 0..99(Long 运算防溢出)。 */
+    private fun percentOf(state: DownloadState): Int =
+        if (state.bytesTotal <= 0) {
+            0
+        } else {
+            ((state.bytesSoFar * 100) / state.bytesTotal).coerceIn(0L, 99L).toInt()
+        }
 
     /** UI 展示完单次提示后调用,清空 toast(原子 CAS 更新:普通读改写会被 IO 侧 update 并发回滚,丢进度合并)。 */
     fun consumeToast() {
@@ -502,18 +545,12 @@ class OnlineViewModel(
         const val TOAST_NOT_ALLOWED = "该曲目不支持下载"
         const val TOAST_FAILED = "下载失败"
         const val TOAST_DONE = "下载完成"
-        const val TOAST_ARM_CANCEL = "再点一次取消下载"
-        const val TOAST_CANCELLED = "已取消下载"
         const val TOAST_ARM_DELETE = "再点一次删除文件"
         const val TOAST_DELETED = "已删除"
         const val TOAST_DELETE_FAILED = "删除失败"
 
-        /** 双击确认武装有效期:3 秒内第二击生效,超时自动解除。 */
+        /** 双击确认武装有效期:3 秒内第二击生效,超时自动解除(删除专用)。 */
         const val CONFIRM_TIMEOUT_MS = 3_000L
-
-        /** 进度终态信号(与 TrackDownloader.progressSnapshot 的约定一致)。 */
-        const val PROGRESS_DONE = 100
-        const val PROGRESS_FAILED = -1
 
         fun initialState(manager: SourceManager): OnlineUiState {
             val sources = manager.all

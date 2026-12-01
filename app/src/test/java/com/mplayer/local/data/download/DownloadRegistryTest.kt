@@ -15,8 +15,9 @@ import org.robolectric.RobolectricTestRunner
  * [DownloadRegistry] 持久化测试(SourceConfigStoreTest 同款手法,Robolectric 真 SharedPreferences):
  * - record 读回 / 跨实例持久化 / 幂等覆盖;
  * - 文件被删 → downloadedKeys 剔除 + 移除持久化(懒清理);
- * - pending 记录 → 读 + 清空生命周期;
- * - remove/clearPending 幂等且持久化,pathOf 不校验存在性;
+ * - pending v2 形态(key→{title, partialPath})读写回、**只读快照不清空**;
+ * - v1 旧形态(缺 partialPath)fail-soft 优雅丢弃;remove/clearPending 幂等且持久化,
+ *   pathOf 不校验存在性;
  * - 并发锤:双线程各 25 次并发 record,单锁串行下 50 条全在(防「读-改-写-持久化」丢更新);
  * - 脏 JSON → 空表起步不崩(登记表是增强,异常绝不外抛)。
  */
@@ -92,17 +93,53 @@ class DownloadRegistryTest {
     }
 
     @Test
-    fun pending_record_read_then_clear_lifecycle() {
+    fun pending_record_read_back_without_draining() {
         val registry = DownloadRegistry(context)
-        registry.recordPending("k1", "晴天")
-        registry.recordPending("k2", "雾中灯塔")
+        registry.recordPending("k1", "晴天", "/data/partial/k1")
+        registry.recordPending("k2", "雾中灯塔", "/data/partial/k2")
 
-        assertEquals(mapOf("k1" to "晴天", "k2" to "雾中灯塔"), registry.pendingRecords())
-        // 读 + 清空:第二次读为空
+        // v2 形态读回:title + partialPath 都在
+        assertEquals(
+            mapOf(
+                "k1" to DownloadRegistry.PendingRecord("晴天", "/data/partial/k1"),
+                "k2" to DownloadRegistry.PendingRecord("雾中灯塔", "/data/partial/k2"),
+            ),
+            registry.pendingRecords(),
+        )
+        // 只读快照**不清空**(pending 必须存活到完成/取消/恢复消费,读清会让断点恢复失效):
+        // 第二次读结果一致
+        assertEquals(
+            mapOf(
+                "k1" to DownloadRegistry.PendingRecord("晴天", "/data/partial/k1"),
+                "k2" to DownloadRegistry.PendingRecord("雾中灯塔", "/data/partial/k2"),
+            ),
+            registry.pendingRecords(),
+        )
+        // 覆盖写:暂停时重写断点路径取最新值
+        registry.recordPending("k1", "晴天", "/data/partial/k1-new")
+        assertEquals(
+            DownloadRegistry.PendingRecord("晴天", "/data/partial/k1-new"),
+            registry.pendingRecords()["k1"],
+        )
+    }
+
+    @Test
+    fun pending_v1_shape_without_partial_path_is_dropped_fail_soft() {
+        // v1 旧形态:key → 标题字符串(无 partialPath)—— 升级场景,必须容忍不崩且整条丢弃
+        context.getSharedPreferences("download_registry", Context.MODE_PRIVATE)
+            .edit()
+            .putString("pending", """{"k1":"晴天","k2":"雾中灯塔"}""")
+            .apply()
+
+        val registry = DownloadRegistry(context)
         assertTrue(registry.pendingRecords().isEmpty())
-        // 清空后可重新记录
-        registry.recordPending("k3", "新歌")
-        assertEquals(mapOf("k3" to "新歌"), registry.pendingRecords())
+
+        // 丢弃后写入自愈:新形态正常读写
+        registry.recordPending("k3", "新歌", "/data/partial/k3")
+        assertEquals(
+            DownloadRegistry.PendingRecord("新歌", "/data/partial/k3"),
+            registry.pendingRecords()["k3"],
+        )
     }
 
     @Test
@@ -110,10 +147,13 @@ class DownloadRegistryTest {
         val registry = DownloadRegistry(context)
         val f = realFile("M_PLAYER/a.mp3")
         registry.record("k1", f.absolutePath)
-        registry.recordPending("k1", "晴天")
+        registry.recordPending("k1", "晴天", "/data/partial/k1")
 
         assertEquals(setOf("k1"), registry.downloadedKeys())
-        assertEquals(mapOf("k1" to "晴天"), registry.pendingRecords())
+        assertEquals(
+            DownloadRegistry.PendingRecord("晴天", "/data/partial/k1"),
+            registry.pendingRecords()["k1"],
+        )
     }
 
     @Test
@@ -135,19 +175,17 @@ class DownloadRegistryTest {
     @Test
     fun clear_pending_is_idempotent_and_persisted() {
         val registry = DownloadRegistry(context)
-        registry.recordPending("k1", "晴天")
-        registry.recordPending("k2", "雾中灯塔")
+        registry.recordPending("k1", "晴天", "/data/partial/k1")
+        registry.recordPending("k2", "雾中灯塔", "/data/partial/k2")
 
         registry.clearPending("k1")
 
-        // pendingRecords() 为「读 + 清空」语义:读到只剩 k2 即证明 k1 已被移除
-        assertEquals(mapOf("k2" to "雾中灯塔"), registry.pendingRecords())
+        assertEquals(setOf("k2"), registry.pendingRecords().keys)
 
         registry.clearPending("k1") // 幂等:对已不存在的键再清一次不崩
 
-        // 移除已持久化:重录一条后用新实例(模拟进程重启)验证 k1 不复现
-        registry.recordPending("k2", "雾中灯塔")
-        assertEquals(mapOf("k2" to "雾中灯塔"), DownloadRegistry(context).pendingRecords())
+        // 移除已持久化:新实例(模拟进程重启)验证 k1 不复现
+        assertEquals(setOf("k2"), DownloadRegistry(context).pendingRecords().keys)
     }
 
     @Test
@@ -169,7 +207,7 @@ class DownloadRegistryTest {
         val registry = DownloadRegistry(context)
         val f = realFile("M_PLAYER/a.mp3")
 
-        // 并发锤:登记表共有五个并发写方(广播/快照/对账/取消/删除),
+        // 并发锤:登记表共有五个并发写方(worker/快照/断点恢复/取消/删除),
         // 单锁串行下「读-改-写-持久化」不丢更新 —— 50 条必须全在
         val t1 = Thread { repeat(25) { i -> registry.record("t1-$i", f.absolutePath) } }
         val t2 = Thread { repeat(25) { i -> registry.record("t2-$i", f.absolutePath) } }
