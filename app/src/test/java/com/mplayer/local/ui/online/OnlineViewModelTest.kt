@@ -1,0 +1,466 @@
+package com.mplayer.local.ui.online
+
+import android.content.Context
+import androidx.test.core.app.ApplicationProvider
+import com.mplayer.local.data.download.TrackDownloader
+import com.mplayer.local.data.source.HttpTransport
+import com.mplayer.local.data.source.SearchableSource
+import com.mplayer.local.data.source.SourceConfigStore
+import com.mplayer.local.data.source.SourceEntry
+import com.mplayer.local.data.source.SourceException
+import com.mplayer.local.data.source.SourceManager
+import com.mplayer.local.data.source.SourceTrack
+import com.mplayer.local.data.source.webdav.WebDavSource
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.setMain
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+
+/**
+ * [OnlineViewModel] 行为测试(Task 8):fake 可搜索源 + 真 [WebDavSource](scripted transport)
+ * 组成 SourceManager;Main 换 UnconfinedTestDispatcher,VM 内 withContext(IO) 的阻塞段
+ * 用轮询等待(SettingsViewModelTest 同款 awaitFlag 手法,零新增依赖)。
+ */
+@RunWith(RobolectricTestRunner::class)
+class OnlineViewModelTest {
+
+    /** 可搜索假源:按页回放脚本结果;[error] 非空即失败形态,[calls] 记录 (query, page)。 */
+    private class FakeSearchableSource(
+        override val id: String,
+        override val displayName: String,
+    ) : SearchableSource {
+        override val canDownload = true
+        override var isConfigured = true
+        val pages = mutableListOf<List<SourceTrack>>()
+        var error: Exception? = null
+        val calls = mutableListOf<Pair<String, Int>>()
+
+        override suspend fun search(query: String, page: Int): List<SourceTrack> {
+            calls += query to page
+            error?.let { throw it }
+            return pages.getOrNull(page) ?: emptyList()
+        }
+
+        override suspend fun resolvePlayUrl(trackId: String): String = "https://play.example/$trackId"
+
+        override suspend fun resolveDownloadUrl(trackId: String): String? = "https://dl.example/$trackId"
+
+        override suspend fun fetchLyrics(trackId: String): String? = null
+    }
+
+    /** 记录请求并按「method+URL 精确相等」脚本回放响应的假 transport(WebDavSource 专用)。 */
+    private class FakeTransport : HttpTransport {
+        val requests = mutableListOf<HttpTransport.Request>()
+        private val scripts = mutableMapOf<Pair<String, String>, Pair<Int, String>>()
+
+        fun script(method: String, url: String, code: Int, body: String) {
+            scripts[method to url] = code to body
+        }
+
+        override fun execute(request: HttpTransport.Request): HttpTransport.Response {
+            requests += request
+            val (code, body) = scripts[request.method to request.url]
+                ?: error("未配置响应脚本:${request.method} ${request.url}")
+            return HttpTransport.Response(code = code, body = body.toByteArray(Charsets.UTF_8))
+        }
+    }
+
+    /** 下载假动作:记录请求曲目并回放脚本结果(直接匹配 VM 的 suspend lambda 形参)。 */
+    private class FakeDownload {
+        val requested = mutableListOf<SourceTrack>()
+        var result: TrackDownloader.Result = TrackDownloader.Result.STARTED
+
+        suspend operator fun invoke(track: SourceTrack): TrackDownloader.Result {
+            requested += track
+            return result
+        }
+    }
+
+    private lateinit var jamendo: FakeSearchableSource
+    private lateinit var custom: FakeSearchableSource
+    private lateinit var webdav: WebDavSource
+    private lateinit var transport: FakeTransport
+    private lateinit var manager: SourceManager
+    private lateinit var fakeDownload: FakeDownload
+
+    /** 播放入口捕获:played = (入队曲目列表, 起播下标)。 */
+    private var played: Pair<List<SourceTrack>, Int>? = null
+
+    @Before
+    fun setUp() {
+        Dispatchers.setMain(UnconfinedTestDispatcher())
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        // 清空避免测试间串扰
+        context.getSharedPreferences("source_config", Context.MODE_PRIVATE)
+            .edit()
+            .clear()
+            .apply()
+        val store = SourceConfigStore(context)
+        store.webDavUrl = BASE_URL
+
+        jamendo = FakeSearchableSource("jamendo", "Jamendo")
+        custom = FakeSearchableSource("custom", "自定义").apply { isConfigured = false }
+        transport = FakeTransport()
+        webdav = WebDavSource(store, transport)
+        manager = SourceManager(listOf(jamendo, webdav, custom))
+        fakeDownload = FakeDownload()
+        played = null
+    }
+
+    @After
+    fun tearDown() {
+        Dispatchers.resetMain()
+    }
+
+    private fun newModel(): OnlineViewModel = OnlineViewModel(
+        manager = manager,
+        playSource = { tracks, index -> played = tracks to index },
+        download = { track -> fakeDownload(track) },
+    )
+
+    /** 轮询等待条件成立(withContext(IO) 为真实线程;超时返回最后一次状态)。 */
+    private fun awaitState(
+        model: OnlineViewModel,
+        predicate: (OnlineUiState) -> Boolean,
+    ): OnlineUiState {
+        val deadline = System.currentTimeMillis() + 5000
+        while (System.currentTimeMillis() < deadline) {
+            val s = model.state.value
+            if (predicate(s)) return s
+            Thread.sleep(10)
+        }
+        return model.state.value
+    }
+
+    // ---------- 初始态与源选择 ----------
+
+    @Test
+    fun initial_state_selects_first_source_in_search_mode() {
+        val model = newModel()
+
+        val s = model.state.value
+        assertEquals(listOf("jamendo", "webdav", "custom"), s.sourceIds)
+        assertEquals(listOf("Jamendo", "WebDAV", "自定义"), s.sourceNames)
+        assertEquals("jamendo", s.selectedSourceId)
+        assertTrue(s.configured)
+        assertNull(s.browsePath) // 搜索模式
+        assertTrue(s.results.isEmpty())
+        assertTrue(s.entries.isEmpty())
+    }
+
+    @Test
+    fun select_unconfigured_source_reports_not_configured() {
+        val model = newModel()
+
+        model.selectSource("custom")
+        assertFalse(model.state.value.configured)
+
+        model.selectSource("jamendo")
+        assertTrue(model.state.value.configured)
+    }
+
+    @Test
+    fun select_source_switches_mode_and_clears_state() {
+        jamendo.pages += listOf(SourceTrack("jamendo", "1", "曲一"))
+        val model = newModel()
+        model.setQuery("你好")
+        model.search()
+        awaitState(model) { it.results.isNotEmpty() }
+        assertEquals(1, model.state.value.results.size)
+
+        // 切到另一可搜索源:结果/错误清空,仍在搜索模式(browsePath=null)
+        model.selectSource("custom")
+        val s = model.state.value
+        assertTrue(s.results.isEmpty())
+        assertNull(s.browsePath)
+        assertNull(s.errorMessage)
+        assertFalse(s.searching)
+
+        // 切到浏览源:进入浏览模式,根目录 = ""
+        transport.script("PROPFIND", "$BASE_URL/", 207, ROOT_MULTISTATUS)
+        model.selectSource("webdav")
+        val b = awaitState(model) { it.entries.isNotEmpty() }
+        assertEquals("", b.browsePath)
+        assertTrue(b.results.isEmpty())
+        assertTrue(b.configured)
+    }
+
+    // ---------- 搜索 ----------
+
+    @Test
+    fun search_success_fills_results_and_enables_load_more() {
+        jamendo.pages += listOf(
+            SourceTrack("jamendo", "1", "曲一", "歌手一"),
+            SourceTrack("jamendo", "2", "曲二", "歌手二"),
+        )
+        val model = newModel()
+        model.setQuery("你好")
+        model.search()
+
+        val s = awaitState(model) { it.results.isNotEmpty() }
+        assertEquals(listOf("曲一", "曲二"), s.results.map { it.title })
+        assertFalse(s.searching)
+        assertTrue(s.canLoadMore)
+        assertEquals(listOf("你好" to 0), jamendo.calls)
+    }
+
+    @Test
+    fun search_source_exception_message_passthrough() {
+        jamendo.error = SourceException("连接失败(HTTP 500)")
+        val model = newModel()
+        model.setQuery("x")
+        model.search()
+
+        val s = awaitState(model) { it.errorMessage != null }
+        assertEquals("连接失败(HTTP 500)", s.errorMessage)
+        assertFalse(s.searching)
+        assertTrue(s.results.isEmpty())
+    }
+
+    @Test
+    fun search_unexpected_failure_shows_generic_chinese_error() {
+        jamendo.error = java.io.IOException("offline")
+        val model = newModel()
+        model.setQuery("x")
+        model.search()
+
+        val s = awaitState(model) { it.errorMessage != null }
+        assertEquals("搜索失败,请检查网络", s.errorMessage)
+    }
+
+    @Test
+    fun search_unconfigured_source_shows_hint_without_network() {
+        val model = newModel()
+        model.selectSource("custom")
+        model.setQuery("x")
+        model.search()
+
+        assertEquals("未配置音源,请先到设置填写", model.state.value.errorMessage)
+        assertTrue(custom.calls.isEmpty()) // 全程未触网
+    }
+
+    @Test
+    fun load_more_appends_next_page_and_stops_when_exhausted() {
+        jamendo.pages += listOf(SourceTrack("jamendo", "1", "曲一"))
+        jamendo.pages += listOf(SourceTrack("jamendo", "2", "曲二"))
+        val model = newModel()
+        model.setQuery("x")
+        model.search()
+        awaitState(model) { it.results.size == 1 }
+
+        // 第 2 页追加
+        model.loadMore()
+        val s = awaitState(model) { it.results.size == 2 }
+        assertEquals(listOf("曲一", "曲二"), s.results.map { it.title })
+        assertTrue(s.canLoadMore)
+        assertEquals(listOf("x" to 0, "x" to 1), jamendo.calls)
+
+        // 第 3 页为空:不再追加,加载更多熄灭
+        model.loadMore()
+        val s2 = awaitState(model) { !it.canLoadMore && !it.searching }
+        assertEquals(2, s2.results.size)
+        assertEquals(listOf("x" to 0, "x" to 1, "x" to 2), jamendo.calls)
+    }
+
+    // ---------- 播放 ----------
+
+    @Test
+    fun play_at_plays_full_results_from_index() {
+        jamendo.pages += listOf(SourceTrack("jamendo", "1", "曲一"), SourceTrack("jamendo", "2", "曲二"))
+        val model = newModel()
+        model.setQuery("x")
+        model.search()
+        awaitState(model) { it.results.size == 2 }
+
+        model.playAt(1)
+
+        val (tracks, index) = played!!
+        assertEquals(2, tracks.size)
+        assertEquals(1, index)
+    }
+
+    @Test
+    fun play_at_out_of_range_is_noop() {
+        val model = newModel()
+
+        model.playAt(0)
+
+        assertNull(played)
+    }
+
+    // ---------- WebDAV 浏览 ----------
+
+    @Test
+    fun select_webdav_enters_browse_mode_and_lists_root() {
+        transport.script("PROPFIND", "$BASE_URL/", 207, ROOT_MULTISTATUS)
+        val model = newModel()
+
+        model.selectSource("webdav")
+
+        val s = awaitState(model) { it.entries.isNotEmpty() }
+        assertEquals("", s.browsePath) // 根目录
+        assertEquals(
+            listOf(
+                SourceEntry(name = "音乐", isDirectory = true, path = "/音乐/"),
+                SourceEntry(name = "晴天.mp3", isDirectory = false, path = "/晴天.mp3"),
+            ),
+            s.entries,
+        )
+        assertTrue(s.configured)
+    }
+
+    @Test
+    fun open_entry_directory_descends_and_browse_up_pops() {
+        transport.script("PROPFIND", "$BASE_URL/", 207, ROOT_MULTISTATUS)
+        transport.script("PROPFIND", "$BASE_URL/%E9%9F%B3%E4%B9%90/", 207, SUBDIR_MULTISTATUS)
+        val model = newModel()
+        model.selectSource("webdav")
+        awaitState(model) { it.entries.size == 2 }
+
+        // 目录下钻:path = entry.path,自动 browse
+        model.openEntry(SourceEntry(name = "音乐", isDirectory = true, path = "/音乐/"))
+        val sub = awaitState(model) { it.browsePath == "/音乐/" && it.entries.size == 1 }
+        assertEquals(
+            SourceEntry(name = "晴天.mp3", isDirectory = false, path = "/音乐/晴天.mp3"),
+            sub.entries.single(),
+        )
+
+        // 弹栈回根:重新列出根目录
+        model.browseUp()
+        val root = awaitState(model) { it.browsePath == "" && it.entries.size == 2 }
+        assertEquals("", root.browsePath)
+
+        // 根再退:浏览初始态(条目清空,不再发请求)
+        val requestsBefore = transport.requests.size
+        model.browseUp()
+        val s = awaitState(model) { it.entries.isEmpty() }
+        assertEquals("", s.browsePath)
+        assertEquals(requestsBefore, transport.requests.size)
+    }
+
+    @Test
+    fun open_entry_file_plays_single_track_with_built_url() {
+        transport.script("PROPFIND", "$BASE_URL/", 207, ROOT_MULTISTATUS)
+        val model = newModel()
+        model.selectSource("webdav")
+        awaitState(model) { it.entries.isNotEmpty() }
+
+        // 只播点击的那一个文件(单曲入队替换,M3 v1 简化)
+        model.openEntry(SourceEntry(name = "晴天.mp3", isDirectory = false, path = "/晴天.mp3"))
+
+        val (tracks, index) = played!!
+        assertEquals(1, tracks.size)
+        assertEquals(0, index)
+        assertEquals(
+            SourceTrack(
+                sourceId = "webdav",
+                trackId = "$BASE_URL/%E6%99%B4%E5%A4%A9.mp3",
+                title = "晴天.mp3",
+            ),
+            tracks.single(),
+        )
+    }
+
+    // ---------- 下载 ----------
+
+    @Test
+    fun download_at_started_shows_toast_then_consumes() {
+        jamendo.pages += listOf(SourceTrack("jamendo", "1", "曲一"))
+        fakeDownload.result = TrackDownloader.Result.STARTED
+        val model = newModel()
+        model.setQuery("x")
+        model.search()
+        awaitState(model) { it.results.isNotEmpty() }
+
+        model.downloadAt(0)
+
+        val s = awaitState(model) { it.toast != null }
+        assertEquals("下载已开始", s.toast)
+        assertEquals(listOf(SourceTrack("jamendo", "1", "曲一")), fakeDownload.requested)
+
+        // UI 展示后消费置空
+        model.consumeToast()
+        assertNull(model.state.value.toast)
+    }
+
+    @Test
+    fun download_at_not_allowed_and_failed_show_respective_toasts() {
+        jamendo.pages += listOf(SourceTrack("jamendo", "1", "曲一"))
+        val model = newModel()
+        model.setQuery("x")
+        model.search()
+        awaitState(model) { it.results.isNotEmpty() }
+
+        fakeDownload.result = TrackDownloader.Result.NOT_ALLOWED
+        model.downloadAt(0)
+        assertEquals("该曲目不支持下载", awaitState(model) { it.toast != null }.toast)
+
+        model.consumeToast()
+        fakeDownload.result = TrackDownloader.Result.FAILED
+        model.downloadAt(0)
+        assertEquals("下载失败", awaitState(model) { it.toast != null }.toast)
+    }
+
+    @Test
+    fun download_at_browse_file_downloads_built_url() {
+        transport.script("PROPFIND", "$BASE_URL/", 207, ROOT_MULTISTATUS)
+        val model = newModel()
+        model.selectSource("webdav")
+        val entries = awaitState(model) { it.entries.isNotEmpty() }.entries
+        val fileIndex = entries.indexOfFirst { !it.isDirectory }
+        assertTrue(fileIndex >= 0)
+
+        model.downloadAt(fileIndex)
+
+        awaitState(model) { it.toast != null }
+        assertEquals(
+            listOf("$BASE_URL/%E6%99%B4%E5%A4%A9.mp3"),
+            fakeDownload.requested.map { it.trackId },
+        )
+    }
+
+    private companion object {
+        const val BASE_URL = "https://dav.example.com/music"
+
+        /** 根目录:自身(/music/,应排除)+ 目录「音乐」+ 文件「晴天.mp3」。 */
+        val ROOT_MULTISTATUS = """
+            <D:multistatus xmlns:D="DAV:">
+              <D:response>
+                <D:href>/music/</D:href>
+                <D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat>
+              </D:response>
+              <D:response>
+                <D:href>/music/%E9%9F%B3%E4%B9%90/</D:href>
+                <D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat>
+              </D:response>
+              <D:response>
+                <D:href>/music/%E6%99%B4%E5%A4%A9.mp3</D:href>
+                <D:propstat><D:prop><D:resourcetype/></D:prop></D:propstat>
+              </D:response>
+            </D:multistatus>
+        """.trimIndent()
+
+        /** /音乐/ 下钻:自身 + 目录内文件「晴天.mp3」。 */
+        val SUBDIR_MULTISTATUS = """
+            <D:multistatus xmlns:D="DAV:">
+              <D:response>
+                <D:href>/music/%E9%9F%B3%E4%B9%90/</D:href>
+                <D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat>
+              </D:response>
+              <D:response>
+                <D:href>/music/%E9%9F%B3%E4%B9%90/%E6%99%B4%E5%A4%A9.mp3</D:href>
+                <D:propstat><D:prop><D:resourcetype/></D:prop></D:propstat>
+              </D:response>
+            </D:multistatus>
+        """.trimIndent()
+    }
+}

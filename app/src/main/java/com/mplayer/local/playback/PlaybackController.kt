@@ -61,6 +61,18 @@ fun buildQueueItems(
     )
 }
 
+/** 在线伪 uri 前缀(与 [OnlineTrackId.URI_SCHEME] 一致):队列/迷你条按它识别在线曲。 */
+private const val ONLINE_URI_PREFIX = OnlineTrackId.URI_SCHEME + ":"
+
+/**
+ * 队列行展示标题(Task 8 纯函数,QueueScreen 渲染调用):
+ * uri 以 `mplayer-src:` 开头(在线伪 uri)→「[在线] <标题|—>」;本地曲原样,标题缺失用 —。
+ */
+fun queueDisplayTitle(title: String?, uri: String?): String {
+    val base = title ?: "—"
+    return if (uri != null && uri.startsWith(ONLINE_URI_PREFIX)) "[在线] $base" else base
+}
+
 /** 越界钳制纯函数:move/remove 守卫复用(越界 no-op 不抛)。 */
 fun validIndex(index: Int, count: Int): Boolean = index in 0 until count
 

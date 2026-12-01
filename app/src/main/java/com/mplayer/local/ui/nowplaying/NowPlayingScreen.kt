@@ -116,6 +116,25 @@ fun NowPlayingScreen(
             )
         }
 
+        // 错误条(M3 Task 8):播放失败时显示在标题与歌词之间;[重试] 从头重播当前曲,
+        // 成功(STATE_READY)/切曲由 controller 清态,错误条自然消失 —— UI 无额外状态
+        val playbackError = state.playbackError
+        if (playbackError != null) {
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(text = playbackError, style = MplayerType.sectionTab, color = c.ink)
+                TapText(
+                    text = "[重试]",
+                    style = MplayerType.sectionTab,
+                    color = c.ink,
+                    onClick = { controller.retryCurrent() },
+                )
+            }
+        }
+
         // 歌词区(中间弹性高度;无歌词时 暂无歌词 占位)
         LyricsPane(
             lyrics = lyrics,

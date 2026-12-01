@@ -1,0 +1,306 @@
+package com.mplayer.local.ui.online
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.mplayer.local.data.download.TrackDownloader
+import com.mplayer.local.data.source.BrowsableSource
+import com.mplayer.local.data.source.SearchableSource
+import com.mplayer.local.data.source.SourceEntry
+import com.mplayer.local.data.source.SourceException
+import com.mplayer.local.data.source.SourceManager
+import com.mplayer.local.data.source.SourceTrack
+import com.mplayer.local.data.source.webdav.WebDavSource
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+/**
+ * 在线 Tab UI 状态(M3 Task 8):
+ * - [browsePath] 非空 = WebDAV 浏览模式当前路径("" = 根目录),null = 搜索模式;
+ * - [toast] 单次提示(下载结果等),UI 展示后经 [OnlineViewModel.consumeToast] 置空;
+ * - [errorMessage] 中文错误(搜索/浏览失败),UI 一行文本展示。
+ */
+data class OnlineUiState(
+    val sourceIds: List<String> = emptyList(),
+    val sourceNames: List<String> = emptyList(),
+    val selectedSourceId: String = "",
+    val configured: Boolean = false,
+    val query: String = "",
+    val searching: Boolean = false,
+    val results: List<SourceTrack> = emptyList(),
+    val canLoadMore: Boolean = false,
+    val browsePath: String? = null,
+    val entries: List<SourceEntry> = emptyList(),
+    val errorMessage: String? = null,
+    val toast: String? = null,
+)
+
+/**
+ * 在线 Tab VM(M3 Task 8):
+ * - 三源选择:仅浏览源(WebDAV)→ 浏览模式(browsePath="" 根目录,自动 browse);
+ *   可搜索源(Jamendo/自定义)→ 搜索模式(清结果);
+ * - 搜索 page 0 起步,[loadMore] page+1 **追加**;失败 errorMessage 中文
+ *   (SourceException.message 透传 / 兜底「搜索失败,请检查网络」),未配置源不触网;
+ * - 浏览:[openEntry] 目录下钻 / 文件播放;[browseUp] 栈回退,根再退回浏览初始态;
+ * - 播放:[playAt] 整页结果入队从 index 起播;浏览文件**只播点击的那一个**
+ *   (单曲入队替换:M3 v1 简化,不做整目录批量入队 —— YAGNI,需要时再扩展);
+ * - 下载:[downloadAt] 经 Dispatchers.IO 调注入的 download(TrackDownloader 为阻塞 IO),
+ *   结果以 [OnlineUiState.toast] 单次提示。
+ *
+ * 依赖全部以 lambda/对象注入:UI 线程只读写状态,网络在 IO 协程。
+ */
+class OnlineViewModel(
+    private val manager: SourceManager,
+    private val playSource: (List<SourceTrack>, Int) -> Unit,
+    private val download: suspend (SourceTrack) -> TrackDownloader.Result,
+) : ViewModel() {
+
+    private val _state = MutableStateFlow(initialState(manager))
+    val state: StateFlow<OnlineUiState> = _state.asStateFlow()
+
+    /** 下一个要取的搜索页码(成功后 = 当前页 + 1;失败不变,重试同页)。 */
+    private var nextSearchPage = 0
+
+    /** 浏览栈:openEntry 下钻前压入当前路径,browseUp 弹出。 */
+    private val browseStack = ArrayDeque<String>()
+
+    private var fetchJob: Job? = null
+    private var browseJob: Job? = null
+
+    /** 选中源是否允许下载(UI ⬇ 显隐用;状态类字段保持精简,派生值走只读属性)。 */
+    val selectedCanDownload: Boolean
+        get() = manager.byId(_state.value.selectedSourceId)?.canDownload ?: false
+
+    // ---------- 源选择 ----------
+
+    /**
+     * 切换音源并按源形态定模式:仅浏览源 → 浏览模式(根目录,自动 browse,未配置不触网);
+     * 可搜索源 → 搜索模式(清结果)。重复点击当前源 = 重置该源模式(等效刷新)。
+     */
+    fun selectSource(id: String) {
+        val source = manager.byId(id) ?: return
+        // 模式切换状态清干净:在途请求取消,结果/条目/错误/翻页一律重置
+        fetchJob?.cancel()
+        browseJob?.cancel()
+        browseStack.clear()
+        nextSearchPage = 0
+        _state.value = _state.value.copy(
+            selectedSourceId = id,
+            configured = source.isConfigured,
+            searching = false,
+            results = emptyList(),
+            canLoadMore = false,
+            entries = emptyList(),
+            errorMessage = null,
+        )
+        when {
+            source is BrowsableSource && source !is SearchableSource -> {
+                _state.value = _state.value.copy(browsePath = "")
+                if (source.isConfigured) browse("")
+            }
+
+            else -> _state.value = _state.value.copy(browsePath = null) // 搜索模式(清结果)
+        }
+    }
+
+    // ---------- 搜索 ----------
+
+    fun setQuery(q: String) {
+        _state.value = _state.value.copy(query = q)
+    }
+
+    /** 发起搜索(page 0):浏览模式/搜索中/空关键词 no-op;未配置源给中文提示不触网。 */
+    fun search() {
+        val s = _state.value
+        if (s.searching || s.browsePath != null) return
+        val source = manager.byId(s.selectedSourceId) as? SearchableSource ?: return
+        if (!source.isConfigured) {
+            _state.value = s.copy(errorMessage = MSG_NOT_CONFIGURED)
+            return
+        }
+        val query = s.query.trim()
+        if (query.isEmpty()) return
+        _state.value = s.copy(
+            searching = true,
+            errorMessage = null,
+            results = emptyList(),
+            canLoadMore = false,
+        )
+        fetchPage(query, page = 0, append = false)
+    }
+
+    /** 加载下一页并**追加**到结果尾部;无可加载页/搜索中/浏览模式 no-op。 */
+    fun loadMore() {
+        val s = _state.value
+        if (s.searching || !s.canLoadMore || s.browsePath != null) return
+        val query = s.query.trim()
+        if (query.isEmpty()) return
+        _state.value = s.copy(searching = true, errorMessage = null)
+        fetchPage(query, page = nextSearchPage, append = true)
+    }
+
+    private fun fetchPage(query: String, page: Int, append: Boolean) {
+        val source = manager.byId(_state.value.selectedSourceId) as? SearchableSource
+        if (source == null) {
+            _state.value = _state.value.copy(searching = false)
+            return
+        }
+        fetchJob = viewModelScope.launch {
+            val tracks = try {
+                // transport 为阻塞 I/O(HttpURLConnection),必须切 IO,避免主线程网络异常
+                withContext(Dispatchers.IO) { source.search(query, page) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: SourceException) {
+                _state.value = _state.value.copy(
+                    searching = false,
+                    errorMessage = e.message ?: MSG_SEARCH_FAILED,
+                )
+                return@launch
+            } catch (e: Exception) {
+                _state.value = _state.value.copy(searching = false, errorMessage = MSG_SEARCH_FAILED)
+                return@launch
+            }
+            nextSearchPage = page + 1
+            _state.value = _state.value.copy(
+                searching = false,
+                errorMessage = null,
+                results = if (append) _state.value.results + tracks else tracks,
+                canLoadMore = tracks.isNotEmpty(),
+            )
+        }
+    }
+
+    // ---------- 播放 / 下载 ----------
+
+    /** 播放搜索结果第 index 项:整页结果入队,从 index 起播(越界 no-op)。 */
+    fun playAt(index: Int) {
+        val results = _state.value.results
+        if (index !in results.indices) return
+        playSource(results, index)
+    }
+
+    /**
+     * 下载第 index 项:搜索模式取 results;浏览模式取该文件条目(WebDAV buildFileUrl 直链)。
+     * 在 Dispatchers.IO 执行(下载器 resolve 为阻塞 IO),结果以单次 toast 提示。
+     */
+    fun downloadAt(index: Int) {
+        val track = when {
+            _state.value.browsePath != null ->
+                entryToTrack(_state.value.entries.getOrNull(index) ?: return) ?: return
+
+            else -> _state.value.results.getOrNull(index)
+        } ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val result = try {
+                download(track)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // 下载器已收敛异常,这里兜底意外抛出,UI 永远拿到一行 toast
+                TrackDownloader.Result.FAILED
+            }
+            _state.value = _state.value.copy(
+                toast = when (result) {
+                    TrackDownloader.Result.STARTED -> TOAST_STARTED
+                    TrackDownloader.Result.NOT_ALLOWED -> TOAST_NOT_ALLOWED
+                    TrackDownloader.Result.FAILED -> TOAST_FAILED
+                },
+            )
+        }
+    }
+
+    /** UI 展示完单次提示后调用,清空 toast。 */
+    fun consumeToast() {
+        if (_state.value.toast != null) {
+            _state.value = _state.value.copy(toast = null)
+        }
+    }
+
+    // ---------- WebDAV 浏览 ----------
+
+    /** 目录下钻:当前路径压栈,path = entry.path,自动 browse;文件 → 单曲播放。 */
+    fun openEntry(entry: SourceEntry) {
+        val current = _state.value.browsePath ?: return // 搜索模式无浏览语义
+        if (entry.isDirectory) {
+            browseStack.addLast(current)
+            _state.value = _state.value.copy(browsePath = entry.path, errorMessage = null)
+            browse(entry.path)
+        } else {
+            val track = entryToTrack(entry) ?: return
+            // 单曲入队替换(M3 v1 简化:列表=[该单曲],从 0 起播;不做整目录批量入队)
+            playSource(listOf(track), 0)
+        }
+    }
+
+    /** 上级:栈回退;根再退回浏览初始态(条目清空不再发请求);搜索模式 no-op。 */
+    fun browseUp() {
+        if (_state.value.browsePath == null) return
+        val parent = browseStack.removeLastOrNull()
+        if (parent == null) {
+            _state.value = _state.value.copy(entries = emptyList(), errorMessage = null)
+            return
+        }
+        _state.value = _state.value.copy(browsePath = parent, errorMessage = null)
+        browse(parent)
+    }
+
+    private fun browse(path: String) {
+        val source = manager.byId(_state.value.selectedSourceId) as? BrowsableSource ?: return
+        browseJob?.cancel()
+        browseJob = viewModelScope.launch {
+            val entries = try {
+                withContext(Dispatchers.IO) { source.browse(path) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: SourceException) {
+                _state.value = _state.value.copy(
+                    entries = emptyList(),
+                    errorMessage = e.message ?: MSG_BROWSE_FAILED,
+                )
+                return@launch
+            } catch (e: Exception) {
+                _state.value = _state.value.copy(entries = emptyList(), errorMessage = MSG_BROWSE_FAILED)
+                return@launch
+            }
+            _state.value = _state.value.copy(entries = entries, errorMessage = null)
+        }
+    }
+
+    /** 浏览文件条目 → 可播曲目:trackId = buildFileUrl 产物(可 GET 直链,播放/下载共用)。 */
+    private fun entryToTrack(entry: SourceEntry?): SourceTrack? {
+        if (entry == null || entry.isDirectory) return null
+        // 浏览模式仅 WebDAV(浏览源),直链构造为 WebDavSource 专有能力
+        val webdav = manager.byId(_state.value.selectedSourceId) as? WebDavSource ?: return null
+        return SourceTrack(
+            sourceId = webdav.id,
+            trackId = webdav.buildFileUrl(entry.path),
+            title = entry.name,
+        )
+    }
+
+    private companion object {
+        const val MSG_NOT_CONFIGURED = "未配置音源,请先到设置填写"
+        const val MSG_SEARCH_FAILED = "搜索失败,请检查网络"
+        const val MSG_BROWSE_FAILED = "连接失败,请检查网络"
+        const val TOAST_STARTED = "下载已开始"
+        const val TOAST_NOT_ALLOWED = "该曲目不支持下载"
+        const val TOAST_FAILED = "下载失败"
+
+        fun initialState(manager: SourceManager): OnlineUiState {
+            val sources = manager.all
+            val first = sources.firstOrNull()
+            return OnlineUiState(
+                sourceIds = sources.map { it.id },
+                sourceNames = sources.map { it.displayName },
+                selectedSourceId = first?.id ?: "",
+                configured = first?.isConfigured ?: false,
+            )
+        }
+    }
+}

@@ -22,6 +22,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mplayer.local.playback.QueueItemUi
 import com.mplayer.local.playback.QueueOps
+import com.mplayer.local.playback.queueDisplayTitle
 import com.mplayer.local.ui.components.TapText
 import com.mplayer.local.ui.theme.HorizontalRule
 import com.mplayer.local.ui.theme.MplayerTheme
@@ -140,11 +141,11 @@ private fun QueueRow(
             .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        // spec §6 装饰:当前曲目 [正在播放] 前缀
+        // spec §6 装饰:当前曲目 [正在播放] 前缀;在线曲(mplayer-src: 伪 uri)加「[在线] 」前缀(Task 8)
         val prefix = if (item.isCurrent) "[正在播放] " else ""
         Column(Modifier.weight(1f)) {
             Text(
-                text = "$prefix${item.title}",
+                text = prefix + queueDisplayTitle(item.title, item.uri),
                 style = MplayerType.trackTitle,
                 color = c.ink,
                 maxLines = 1,

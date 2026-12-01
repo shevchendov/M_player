@@ -42,9 +42,12 @@ import com.mplayer.local.ServiceLocator
 import com.mplayer.local.data.db.GroupBy
 import com.mplayer.local.data.db.TrackEntity
 import com.mplayer.local.data.scanner.LibraryRepository
+import com.mplayer.local.data.source.SourceTrack
 import com.mplayer.local.ui.components.BottomListPadding
 import com.mplayer.local.ui.components.TapText
 import com.mplayer.local.ui.components.TrackRow
+import com.mplayer.local.ui.online.OnlinePane
+import com.mplayer.local.ui.online.OnlineViewModel
 import com.mplayer.local.ui.playlist.PlaylistsScreen
 import com.mplayer.local.ui.playlist.PlaylistsViewModel
 import com.mplayer.local.ui.theme.HorizontalRule
@@ -71,11 +74,14 @@ private fun hasNotificationPermission(context: android.content.Context): Boolean
         ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
     } ?: true
 
-/** 顶栏 Tab(M2 全部启用;「在线」M3 接线前置灰)。 */
+/** 顶栏 Tab(M2 全部启用;M3 Task 8「在线」接线启用)。 */
 private data class LibraryTab(val label: String, val mode: Mode?, val enabled: Boolean)
 
 /** 「列表」Tab 下标(TABS 中的固定位置;渲染 PlaylistsPane)。 */
 private const val TAB_PLAYLISTS = 4
+
+/** 「在线」Tab 下标(TABS 中的固定位置;渲染 OnlinePane)。 */
+private const val TAB_ONLINE = 5
 
 private val TABS = listOf(
     LibraryTab("乐库", Mode.Flat, true),
@@ -83,7 +89,7 @@ private val TABS = listOf(
     LibraryTab("专辑", Mode.Grouped(GroupBy.ALBUM), true),
     LibraryTab("文件夹", Mode.Grouped(GroupBy.FOLDER), true),
     LibraryTab("列表", null, true),
-    LibraryTab("在线", null, false),
+    LibraryTab("在线", null, true),
 )
 
 private fun modeForTab(index: Int): Mode = TABS[index].mode ?: Mode.Flat
@@ -95,6 +101,7 @@ fun LibraryScreen(
     onOpenPlaylist: (Long) -> Unit = {},
     playlistsModel: PlaylistsViewModel? = null,
     onOpenSettings: () -> Unit = {},
+    onPlaySource: (List<SourceTrack>, Int) -> Unit = { _, _ -> },
 ) {
     val context = LocalContext.current
     val model: LibraryViewModel = viewModel(initializer = {
@@ -105,6 +112,15 @@ fun LibraryScreen(
                 LibraryRepository(ServiceLocator.database(appContext).trackDao())
                     .refreshLibrary(appContext)
             },
+        )
+    })
+    // 在线 Tab VM(M3 Task 8):manager/download 走 ServiceLocator,播放入队经 onPlaySource
+    val onlineModel: OnlineViewModel = viewModel(initializer = {
+        val appContext = context.applicationContext
+        OnlineViewModel(
+            manager = ServiceLocator.sourceManager(appContext),
+            playSource = onPlaySource,
+            download = { track -> ServiceLocator.trackDownloader(appContext).download(track) },
         )
     })
     val state by model.state.collectAsStateWithLifecycle()
@@ -217,6 +233,9 @@ fun LibraryScreen(
                     } else {
                         PaneMessage("暂无歌单")
                     }
+                } else if (nav.selectedTab == TAB_ONLINE) {
+                    // 「在线」Tab(M3 Task 8):搜索/浏览/播放/下载(顶部 Tab 行保留)
+                    OnlinePane(model = onlineModel, onOpenSettings = onOpenSettings)
                 } else {
                     when (val s = state) {
                         // 权限/错误/加载态必须先于 Ready 渲染(终审 C1:拒绝后不能伪装成空库)
