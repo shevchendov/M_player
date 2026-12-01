@@ -1,5 +1,7 @@
 package com.mplayer.local.data.source
 
+import com.mplayer.local.data.source.jamendo.JamendoSource
+
 /**
  * 音源注册表与统一路由(Task 6 接入 ServiceLocator,Task 5/6/7 消费)。
  *
@@ -36,20 +38,16 @@ class SourceManager internal constructor(
 
     companion object {
         /**
-         * 生产默认音源表。
+         * 生产默认音源表,固定顺序 [jamendo, webdav, custom](UI 按此顺序展示)。
          *
-         * TODO(Task 2~4):各真实实现落地后在此注册,保持固定顺序:
-         * ```
-         * listOf(
-         *     JamendoSource(store, transport),
-         *     WebDavSource(store, transport),
-         *     CustomApiSource(store, transport),
-         * )
-         * ```
-         * 当前为空表占位:Task 1 仅有抽象骨架,生产侧在 Task 6 接入前无调用方,
-         * Task 2~4 均先于 Task 6 完成。
+         * jamendo 已落地注册(Task 2);webdav / custom 待 Task 3/4 落地后
+         * 在对应注释位置补齐,占位顺序保持不变。
          */
-        @Suppress("UNUSED_PARAMETER")
-        private fun defaultSources(store: SourceConfigStore, transport: HttpTransport): List<MusicSource> = emptyList()
+        private fun defaultSources(store: SourceConfigStore, transport: HttpTransport): List<MusicSource> =
+            listOf(
+                JamendoSource(store, transport),
+                // Task 3:WebDavSource(store, transport),
+                // Task 4:CustomApiSource(store, transport),
+            )
     }
 }

@@ -7,6 +7,7 @@ import java.net.URL
 /**
  * HTTP 抽象(不引第三方网络库):实现方负责建立连接并读回响应体。
  * 非 2xx 不抛,由调用方按 [HttpTransport.Response.code] 判;超时/IO 抛原生异常。
+ * 请求体暂不支持:[Request] 尚无 body 字段,落地前仅适用无体请求(GET 等)。
  */
 interface HttpTransport {
 
@@ -40,16 +41,18 @@ class HttpUrlTransport : HttpTransport {
                 conn.setRequestProperty("User-Agent", USER_AGENT)
             }
             request.headers.forEach { (name, value) -> conn.setRequestProperty(name, value) }
-            if (request.method != "GET" && request.method != "HEAD") {
-                conn.doOutput = true
-            }
             val code = conn.responseCode
             val stream: InputStream? = if (code in 200..299) conn.inputStream else conn.errorStream
             val body = stream?.use { it.readBytes() } ?: ByteArray(0)
+            // headerFields 首个 key 为 null(状态行,Android/JVM 均如此),过滤后再交给 Response
+            val headers = conn.headerFields?.entries
+                ?.filter { it.key != null }
+                ?.associate { it.key as String to it.value }
+                ?: emptyMap()
             return HttpTransport.Response(
                 code = code,
                 body = body,
-                headers = conn.headerFields ?: emptyMap(),
+                headers = headers,
             )
         } finally {
             conn.disconnect()
