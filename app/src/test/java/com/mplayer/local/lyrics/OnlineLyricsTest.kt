@@ -3,6 +3,7 @@ package com.mplayer.local.lyrics
 import com.mplayer.local.data.source.SourceException
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -56,5 +57,24 @@ class OnlineLyricsTest {
     @Test
     fun null_for_null_uri() = runTest {
         assertNull(OnlineLyrics { _, _ -> "[00:01.00]x" }.resolve(null))
+    }
+
+    @Test
+    fun fetch_executes_off_caller_thread() = runTest {
+        // M3-1 回归:resolve 由主线程(LaunchedEffect)调用,fetch 必须切到 IO 调度器执行。
+        // 若仍占用调用方线程,真机上阻塞网络 IO 会抛 NetworkOnMainThreadException 且被 runCatching
+        // 吞成 null → 在线曲恒显「暂无歌词」(Robolectric/单测不设主线程网络检查,只能在线程上断言)。
+        val callerThread = Thread.currentThread()
+        var fetchThread: Thread? = null
+        val lyrics = OnlineLyrics { _, _ -> fetchThread = Thread.currentThread(); "[00:01.00]第一句" }
+            .resolve("mplayer-src://jamendo/42")
+
+        assertEquals(1, (lyrics as Lyrics.Synced).lines.size)
+        assertNotNull(fetchThread)
+        val thread = fetchThread!!
+        assertTrue(
+            "fetch 不得占用调用方线程,实际:${thread.name}",
+            thread !== callerThread && !thread.name.startsWith("Test worker"),
+        )
     }
 }
