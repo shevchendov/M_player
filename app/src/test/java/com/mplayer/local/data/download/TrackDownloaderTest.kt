@@ -2,11 +2,16 @@ package com.mplayer.local.data.download
 
 import android.app.Application
 import android.app.DownloadManager
+import android.content.ContentProvider
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.database.Cursor
+import android.database.MatrixCursor
 import android.net.Uri
 import android.os.Environment
 import android.os.Looper
+import android.provider.MediaStore
 import androidx.test.core.app.ApplicationProvider
 import com.mplayer.local.data.source.MusicSource
 import com.mplayer.local.data.source.SourceException
@@ -15,6 +20,7 @@ import com.mplayer.local.data.source.SourceTrack
 import java.io.File
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -22,6 +28,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
+import org.robolectric.shadows.ShadowContentResolver
 import org.robolectric.shadows.ShadowMediaScannerConnection
 
 /**
@@ -33,6 +40,9 @@ import org.robolectric.shadows.ShadowMediaScannerConnection
  *   单任务查询异常隔离、入队宽限期、无键不跟踪、空闲零查询;
  * - 已下载登记:入队写 pending、完成广播/快照终态两路冗余登记 key→path、
  *   reconcilePending 按标题唯一匹配对账补录(歧义保守跳过);
+ * - 取消在途:解除跟踪 + 清 pending,无条件收敛(重复取消/未入队键不崩);
+ * - 删除阶梯:直删成功清理登记与媒体库旧行 / 登记缺失或文件已被外部删 → 纯清理 / 直删失败走
+ *   MediaStore 回退(FakeMediaStoreProvider 假体,不触真媒体库);
  * - [DownloadFileName.from] 的解码/回退/非法字符/补扩展名规则。
  */
 @RunWith(RobolectricTestRunner::class)
@@ -84,6 +94,60 @@ class TrackDownloaderTest {
         operator fun invoke(id: Long): DownloadStatus? {
             queries += id
             return statuses[id]
+        }
+    }
+
+    /**
+     * 假媒体库提供器(注册在 authority "media" 下,供 MediaStore 删除阶梯回退测试):
+     * 内存表 id→DATA,支持「DATA=? 过滤查询」与「按行 id / 按 DATA 过滤删除」,
+     * 只实现删除阶梯用到的最小面。Robolectric 不自动 attachInfo,假体不使用 getContext()。
+     */
+    private class FakeMediaStoreProvider : ContentProvider() {
+        val rows = LinkedHashMap<Long, String>()
+        private var nextId = 1L
+
+        fun insert(data: String) {
+            rows[nextId++] = data
+        }
+
+        override fun onCreate(): Boolean = true
+
+        override fun getType(uri: Uri): String? = null
+
+        override fun insert(uri: Uri, values: ContentValues?): Uri? = null
+
+        override fun update(
+            uri: Uri,
+            values: ContentValues?,
+            selection: String?,
+            args: Array<out String>?,
+        ): Int = 0
+
+        override fun query(
+            uri: Uri,
+            projection: Array<out String>?,
+            selection: String?,
+            args: Array<out String>?,
+            sortOrder: String?,
+        ): Cursor {
+            val filter = args?.firstOrNull()
+            return MatrixCursor(arrayOf(MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DATA)).apply {
+                rows.filterValues { filter == null || it == filter }
+                    .forEach { (id, data) -> addRow(arrayOf<Any>(id, data)) }
+            }
+        }
+
+        override fun delete(uri: Uri, selection: String?, args: Array<out String>?): Int {
+            // 单行删除:content://media/external/file/<id>;集合删除:按 DATA 过滤
+            val rowId = uri.lastPathSegment?.toLongOrNull()
+            return if (rowId != null) {
+                if (rows.remove(rowId) != null) 1 else 0
+            } else {
+                val filter = args?.firstOrNull()
+                val victims = rows.filterValues { it == filter }.keys
+                victims.forEach { rows.remove(it) }
+                victims.size
+            }
         }
     }
 
@@ -569,6 +633,94 @@ class TrackDownloaderTest {
         // 无匹配(可能仍在下载/进程死亡前未完成):pending 原样保留
         assertEquals(mapOf("k1" to "晴天"), registry.pendingRecords())
         assertTrue(downloader.downloadedKeys().isEmpty())
+    }
+
+    // ---------- 取消在途下载 ----------
+
+    @Test
+    fun cancel_untracks_key_clears_pending_and_converges_unconditionally() = runTest {
+        val query = FakeStatusQuery()
+        val downloader = progressDownloader(query)
+        downloader.download(track("webdav"), "webdav:42")
+        query.put(0L, DownloadStatus(DownloadManager.STATUS_RUNNING, 340L, 1_000L))
+        assertEquals(mapOf("webdav:42" to 34), downloader.progressSnapshot())
+
+        downloader.cancel("webdav:42")
+
+        // 系统侧 remove + 无条件收敛:跟踪表清空 → 快照不再回报;pending 一并清掉
+        assertTrue(downloader.progressSnapshot().isEmpty())
+        assertTrue(registry.pendingRecords().isEmpty())
+
+        // 无条件收敛:重复取消(反查不到 id)、从没入队过的键,均不崩且状态保持干净
+        downloader.cancel("webdav:42")
+        downloader.cancel("从没入队过的键")
+        assertTrue(downloader.progressSnapshot().isEmpty())
+        assertTrue(registry.pendingRecords().isEmpty())
+    }
+
+    @Test
+    fun cancel_removes_task_from_system_download_manager() = runTest {
+        source.downloadUrl = "https://dl.example.com/42.mp3"
+        val downloader = downloader()
+        downloader.download(track("webdav"), "webdav:42") // downloadId = 0
+
+        downloader.cancel("webdav:42")
+
+        // 系统侧任务已移除:再查本地路径取不到(任务行已删)
+        assertNull(downloader.localPathOf(0L))
+    }
+
+    // ---------- 删除已下载(三级阶梯) ----------
+
+    @Test
+    fun delete_existing_file_deletes_file_registry_and_mediastore_row() = runTest {
+        val file = realFile("M_PLAYER/晴天.mp3")
+        val fake = FakeMediaStoreProvider()
+        ShadowContentResolver.registerProviderInternal("media", fake)
+        fake.insert(file.absolutePath) // 媒体库已索引该文件(直删后旧行要清)
+        registry.record("k1", file.absolutePath)
+
+        val deleted = downloader().deleteDownloaded("k1")
+
+        // 阶梯 1:文件在 → 直删成功 → 清登记 + 尽力清媒体库旧行
+        assertTrue(deleted)
+        assertFalse(file.exists())
+        assertNull(registry.pathOf("k1"))
+        assertTrue(fake.rows.isEmpty())
+    }
+
+    @Test
+    fun delete_missing_entry_or_stale_path_is_cleanup_only_and_returns_true() = runTest {
+        val downloader = downloader()
+
+        // 形态 A:登记表根本没有该键(懒清理过/从未登记)→ 纯清理,幂等返回 true
+        assertTrue(downloader.deleteDownloaded("k1"))
+
+        // 形态 B:登记的路径指向不存在的文件(文件被外部删除、懒清理尚未触达)
+        val stale = File(context.filesDir, "M_PLAYER/gone.mp3") // 不创建
+        registry.record("k2", stale.absolutePath)
+        assertTrue(downloader.deleteDownloaded("k2"))
+        assertNull(registry.pathOf("k2"))
+    }
+
+    @Test
+    fun delete_undeletable_file_falls_back_to_mediastore_and_returns_true() = runTest {
+        // 非空目录:File.delete() 必败 → 走 MediaStore 回退(经媒体库删行)
+        val dir = File(context.filesDir, "M_PLAYER/stubborn").apply {
+            mkdirs()
+            File(this, "child.txt").writeText("x")
+        }
+        val fake = FakeMediaStoreProvider()
+        ShadowContentResolver.registerProviderInternal("media", fake)
+        fake.insert(dir.absolutePath)
+        registry.record("k1", dir.absolutePath)
+
+        val deleted = downloader().deleteDownloaded("k1")
+
+        // 回退删除成功:登记清掉(目录本体由假体管理,不触真文件系统)
+        assertTrue(deleted)
+        assertNull(registry.pathOf("k1"))
+        assertTrue(fake.rows.isEmpty())
     }
 
     // ---------- DownloadFileName ----------

@@ -16,6 +16,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
+import kotlin.time.Duration.Companion.milliseconds
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -33,6 +34,7 @@ import org.robolectric.RobolectricTestRunner
  * 下载进度(方案 A):假 progress 用可变 backing map,[refreshProgress] 经 runBlocking 直调
  * (内部切真实 IO),终态消费/去重守卫/键格式均有覆盖。
  * 已下载登记(三态行尾):假 downloadedKeys/reconcile 注入,覆盖 init 装载、100 并入、✓ 守卫。
+ * 取消/删除(双击确认):假 cancel/delete 注入 + 超时注入,覆盖武装/执行/守卫/超时解除。
  */
 @RunWith(RobolectricTestRunner::class)
 class OnlineViewModelTest {
@@ -98,6 +100,9 @@ class OnlineViewModelTest {
     private lateinit var manager: SourceManager
     private lateinit var fakeDownload: FakeDownload
 
+    /** Main 测试调度器:超时协程走虚拟时间,测试用 [testDispatcher.scheduler] 推进。 */
+    private val testDispatcher = UnconfinedTestDispatcher()
+
     /** 进度假快照的 backing map:VM 的 progress() 每次读取其当前内容拷贝(测试直接改写)。 */
     private val fakeProgress = LinkedHashMap<String, Int>()
 
@@ -107,12 +112,24 @@ class OnlineViewModelTest {
     /** 对账注入点被调次数(断言 init 先对账后读表)。 */
     private var reconcileCalls = 0
 
+    /** 取消注入点被调记录(断言武装第一击不触发、第二击才触发)。 */
+    private val cancelCalls = mutableListOf<String>()
+
+    /** 删除注入点被调记录。 */
+    private val deleteCalls = mutableListOf<String>()
+
+    /** 删除注入点回放结果(默认成功)。 */
+    private var deleteResult = true
+
+    /** 取消注入点回放异常(非 null 即抛,验证状态无条件收敛)。 */
+    private var cancelError: Exception? = null
+
     /** 播放入口捕获:played = (入队曲目列表, 起播下标)。 */
     private var played: Pair<List<SourceTrack>, Int>? = null
 
     @Before
     fun setUp() {
-        Dispatchers.setMain(UnconfinedTestDispatcher())
+        Dispatchers.setMain(testDispatcher)
         val context = ApplicationProvider.getApplicationContext<Context>()
         // 清空避免测试间串扰
         context.getSharedPreferences("source_config", Context.MODE_PRIVATE)
@@ -131,6 +148,10 @@ class OnlineViewModelTest {
         fakeProgress.clear()
         fakeDownloadedKeys.clear()
         reconcileCalls = 0
+        cancelCalls.clear()
+        deleteCalls.clear()
+        deleteResult = true
+        cancelError = null
         played = null
     }
 
@@ -139,13 +160,22 @@ class OnlineViewModelTest {
         Dispatchers.resetMain()
     }
 
-    private fun newModel(): OnlineViewModel = OnlineViewModel(
+    private fun newModel(confirmTimeoutMs: Long = 3_000L): OnlineViewModel = OnlineViewModel(
         manager = manager,
         playSource = { tracks, index -> played = tracks to index },
         download = { track, key -> fakeDownload(track, key) },
         progress = { fakeProgress.toMap() },
         downloadedKeys = { fakeDownloadedKeys.toSet() },
         reconcileDownloads = { reconcileCalls++ },
+        cancelDownload = { key ->
+            cancelCalls += key
+            cancelError?.let { throw it }
+        },
+        deleteDownloaded = { key ->
+            deleteCalls += key
+            deleteResult
+        },
+        confirmTimeoutMs = confirmTimeoutMs,
     )
 
     /** 轮询等待条件成立(withContext(IO) 为真实线程;超时返回最后一次状态)。 */
@@ -616,6 +646,124 @@ class OnlineViewModelTest {
 
         assertEquals(0, fakeDownload.requested.size)
         assertTrue(model.state.value.downloadProgress.isEmpty())
+    }
+
+    // ---------- 取消/删除(双击确认) ----------
+
+    @Test
+    fun cancel_tap_first_arms_without_invoking_cancel() {
+        jamendo.pages += listOf(SourceTrack("jamendo", "1", "曲一"))
+        val model = newModel()
+        startDownloadOfFirstResult(model)
+
+        model.cancelTap("jamendo:1")
+
+        // 第一击:只武装 + 提示,不执行取消
+        val s = model.state.value
+        assertEquals(ArmedConfirm(Action.CANCEL, "jamendo:1"), s.armedConfirm)
+        assertEquals("再点一次取消下载", s.toast)
+        assertTrue(cancelCalls.isEmpty())
+    }
+
+    @Test
+    fun cancel_tap_second_invokes_cancel_and_removes_progress() {
+        jamendo.pages += listOf(SourceTrack("jamendo", "1", "曲一"))
+        val model = newModel()
+        startDownloadOfFirstResult(model)
+        model.cancelTap("jamendo:1") // 第一击:武装
+
+        model.cancelTap("jamendo:1") // 第二击:执行
+
+        val s = awaitState(model) { it.downloadProgress.isEmpty() && it.toast != null }
+        assertEquals("已取消下载", s.toast)
+        assertNull(s.armedConfirm) // 武装已解除
+        assertEquals(listOf("jamendo:1"), cancelCalls)
+    }
+
+    @Test
+    fun cancel_tap_converges_state_even_when_cancel_lambda_throws() {
+        jamendo.pages += listOf(SourceTrack("jamendo", "1", "曲一"))
+        val model = newModel()
+        startDownloadOfFirstResult(model)
+        model.cancelTap("jamendo:1")
+        cancelError = IllegalStateException("取消通道炸了")
+
+        model.cancelTap("jamendo:1") // 第二击:注入实现抛异常
+
+        // 取消必须无条件收敛:异常被吞,百分比照样撤下、toast 照给
+        val s = awaitState(model) { it.downloadProgress.isEmpty() && it.toast != null }
+        assertEquals("已取消下载", s.toast)
+        assertNull(s.armedConfirm)
+    }
+
+    @Test
+    fun delete_tap_second_true_path_removes_checkmark_and_toasts_deleted() {
+        fakeDownloadedKeys += "jamendo:1"
+        val model = newModel()
+        awaitState(model) { it.downloadedKeys.isNotEmpty() } // 装载屏障
+
+        model.downloadedTap("jamendo:1") // 第一击:武装
+        val armed = model.state.value
+        assertEquals(ArmedConfirm(Action.DELETE, "jamendo:1"), armed.armedConfirm)
+        assertEquals("再点一次删除文件", armed.toast)
+        assertTrue(deleteCalls.isEmpty())
+
+        model.downloadedTap("jamendo:1") // 第二击:执行
+
+        val s = awaitState(model) { it.toast != null && it.armedConfirm == null }
+        assertEquals("已删除", s.toast)
+        assertTrue(s.downloadedKeys.isEmpty()) // ✓ 撤下
+        assertEquals(listOf("jamendo:1"), deleteCalls)
+    }
+
+    @Test
+    fun delete_tap_false_path_keeps_checkmark_and_toasts_failed() {
+        fakeDownloadedKeys += "jamendo:1"
+        deleteResult = false
+        val model = newModel()
+        awaitState(model) { it.downloadedKeys.isNotEmpty() }
+        model.downloadedTap("jamendo:1")
+
+        model.downloadedTap("jamendo:1") // 第二击:删除失败
+
+        // 诚实失败:✓ 保留(登记与文件现状一致)、武装解除、提示可走系统文件管理器
+        val s = awaitState(model) { it.toast != null && it.armedConfirm == null }
+        assertEquals("删除失败", s.toast)
+        assertEquals(setOf("jamendo:1"), s.downloadedKeys)
+    }
+
+    @Test
+    fun taps_on_rows_in_wrong_state_are_noops() {
+        jamendo.pages += listOf(SourceTrack("jamendo", "1", "曲一"))
+        val model = newModel()
+        startDownloadOfFirstResult(model) // jamendo:1 在下载中,未下载完成
+
+        model.downloadedTap("jamendo:1") // 该键不在 downloadedKeys → no-op
+        model.cancelTap("别的键") // 不在 downloadProgress → no-op
+
+        assertNull(model.state.value.armedConfirm)
+        assertTrue(cancelCalls.isEmpty())
+        assertTrue(deleteCalls.isEmpty())
+    }
+
+    @Test
+    fun armed_confirm_expires_after_timeout_without_invoking_action() {
+        jamendo.pages += listOf(SourceTrack("jamendo", "1", "曲一"))
+        val model = newModel(confirmTimeoutMs = 1L)
+        startDownloadOfFirstResult(model)
+        model.cancelTap("jamendo:1")
+        assertEquals(ArmedConfirm(Action.CANCEL, "jamendo:1"), model.state.value.armedConfirm)
+
+        // 超时协程走 Main 测试调度器的虚拟时间:推进即解除武装,不执行动作
+        testDispatcher.scheduler.advanceTimeBy(1_000.milliseconds)
+        testDispatcher.scheduler.runCurrent()
+
+        assertNull(model.state.value.armedConfirm)
+        assertTrue(cancelCalls.isEmpty())
+        // 解除后再次点击 = 重新武装(而非执行),仍是第一击
+        model.cancelTap("jamendo:1")
+        assertEquals(ArmedConfirm(Action.CANCEL, "jamendo:1"), model.state.value.armedConfirm)
+        assertTrue(cancelCalls.isEmpty())
     }
 
     private companion object {

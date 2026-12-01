@@ -2,15 +2,18 @@ package com.mplayer.local.data.download
 
 import android.app.DownloadManager
 import android.content.BroadcastReceiver
+import android.content.ContentUris
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Environment
+import android.provider.MediaStore
 import androidx.core.content.ContextCompat
 import com.mplayer.local.data.source.SourceManager
 import com.mplayer.local.data.source.SourceTrack
+import java.io.File
 import java.net.URLDecoder
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
@@ -40,6 +43,13 @@ import kotlinx.coroutines.CancellationException
  * 已下载登记([DownloadRegistry],行尾三态 + 防重复下载):入队即记 pending(key→标题),
  * 完成经广播与快照**两路冗余**登记 key→本地路径(均幂等);进程死亡期间完成的下载由
  * [reconcilePending] 按「标题唯一匹配」对账补录。
+ *
+ * 取消与删除(行尾三态的双击确认动作,均要求调用方在 IO 线程执行):
+ * - [cancel] 反查 downloadId 后系统侧 remove,并**无条件收敛**本地状态
+ *   (跟踪表/id 映射/pending 全清,remove 抛异常或反查不到 id 也照清 —— 陈旧百分比行绝不允许不可取消);
+ * - [deleteDownloaded] 三级删除阶梯:登记有路径且文件在 → 直删(本应用贡献的文件有写权限);
+ *   直删失败 → MediaStore 回退(经媒体库删本应用贡献的行);再失败 → 诚实返回 false
+ *   (VM 保留 ✓ 并提示,引导用户走系统文件管理器;不弹系统确认对话框)。
  */
 class TrackDownloader(
     context: Context,
@@ -166,6 +176,120 @@ class TrackDownloader(
             }
         }
     }
+
+    // ---------- 取消在途下载 ----------
+
+    /**
+     * 取消在途下载(调用方在 IO):按进度键反查 downloadId(遍历 [keyByDownloadId] 与 [tracked],
+     * 两者可能不同步 —— 快照消费终态会移除 tracked 但保留 id 映射)后系统侧 [DownloadManager.remove]。
+     *
+     * **无条件收敛**:remove 抛异常或反查不到 id(任务已被系统清除/重复点击)时,
+     * 跟踪表、id 映射、pending 登记一律照清 —— 陈旧百分比行绝不允许变成不可取消的行。
+     * 幂等:重复取消安全。
+     */
+    fun cancel(progressKey: String) {
+        val ids = buildList {
+            for ((id, key) in keyByDownloadId) if (key == progressKey) add(id)
+            for ((id, enqueued) in tracked) if (enqueued.key == progressKey) add(id)
+        }.distinct()
+        for (id in ids) {
+            try {
+                downloadManager.remove(id)
+            } catch (e: Exception) {
+                // 系统侧移除失败(任务已消失/ROM 差异):忽略,本地状态照样收敛
+            }
+            tracked.remove(id)
+            keyByDownloadId.remove(id)
+        }
+        registry.clearPending(progressKey)
+    }
+
+    // ---------- 删除已下载 ----------
+
+    /**
+     * 删除已下载文件并清理登记(调用方在 IO),三级阶梯、每一级外部调用各自 try/catch,异常不外抛:
+     * 1. 登记无路径(懒清理过/从未登记)→ 纯清理登记并返回 true(文件本就不在,行尾回 ⬇);
+     * 2. 文件在 → 直删 [File.delete](本应用贡献的文件,公共 Music 目录有写权限);失败
+     *    → MediaStore 回退:按 `DATA = path` 查出媒体库行 → [ContentResolver.delete](直删失败常见于
+     *    媒体库持有句柄/共享存储限制,经媒体库删本应用贡献的行是标准兜底);
+     * 3. 删除成功 → 清登记 + 尽力按路径清媒体库旧行(乐库条目立即消失;该步失败不影响结果)。
+     * 再失败 → 返回 false:VM 保留 ✓ 并提示「删除失败」,引导用户走系统文件管理器 ——
+     * 诚实的失败优于静默丢状态(登记还在,✓ 与文件现状一致)。
+     */
+    fun deleteDownloaded(progressKey: String): Boolean {
+        val path = registry.pathOf(progressKey)
+        if (path == null) {
+            // 登记已无路径:纯清理(幂等),行尾回 ⬇
+            registry.remove(progressKey)
+            return true
+        }
+        val file = File(path)
+        if (!file.exists()) {
+            // 登记陈旧(文件已被外部删除,懒清理尚未触达):同「无路径」纯清理
+            registry.remove(progressKey)
+            return true
+        }
+        val deletedDirectly = try {
+            file.delete()
+        } catch (e: Exception) {
+            false
+        }
+        if (deletedDirectly) {
+            cleanupAfterDelete(progressKey, path)
+            return true
+        }
+        val deletedViaMediaStore = try {
+            deleteViaMediaStore(path)
+        } catch (e: Exception) {
+            false
+        }
+        return if (deletedViaMediaStore) {
+            cleanupAfterDelete(progressKey, path)
+            true
+        } else {
+            false // 诚实失败:✓ 保留、toast 提示,可用系统文件管理器删除
+        }
+    }
+
+    /** 删除成功后的清理:清登记(必须成功)+ 尽力清媒体库旧行(失败不影响删除结果)。 */
+    private fun cleanupAfterDelete(progressKey: String, path: String) {
+        registry.remove(progressKey)
+        try {
+            // 直删的文件在媒体库的旧行要等下次扫描才消失:按路径主动清,乐库条目立即消失
+            appContext.contentResolver.delete(
+                mediaCollection(),
+                "${MediaStore.MediaColumns.DATA} = ?",
+                arrayOf(path),
+            )
+        } catch (e: Exception) {
+            // 尽力而为:未索引/ROM 差异等场景忽略,下次曲库刷新自然对齐
+        }
+    }
+
+    /** MediaStore 回退删除:按 `DATA = path` 查行 → 按行 id 单删;查不到/删 0 行 → false。 */
+    private fun deleteViaMediaStore(path: String): Boolean {
+        val collection = mediaCollection()
+        val id = appContext.contentResolver.query(
+            collection,
+            arrayOf(MediaStore.MediaColumns._ID),
+            "${MediaStore.MediaColumns.DATA} = ?",
+            arrayOf(path),
+            null,
+        )?.use { cursor ->
+            if (cursor.moveToFirst()) cursor.getLong(0) else null
+        } ?: return false
+        return appContext.contentResolver.delete(
+            ContentUris.withAppendedId(collection, id),
+            null,
+            null,
+        ) > 0
+    }
+
+    /**
+     * 媒体库 external files 集合(含 downloads 子集;API 26 起可用 ——
+     * MediaStore.Downloads 为 API 29+,minSdk 26 不可引用)。
+     */
+    private fun mediaCollection(): Uri = MediaStore.Files.getContentUri("external")
 
     // ---------- 下载进度(App 内百分比) ----------
 

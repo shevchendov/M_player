@@ -122,7 +122,7 @@ fun LibraryScreen(
             },
         )
     })
-    // 在线 Tab VM(M3 Task 8):manager/download/progress/已下载登记走 ServiceLocator,播放入队经 onPlaySource
+    // 在线 Tab VM(M3 Task 8):manager/download/progress/已下载登记/取消/删除走 ServiceLocator,播放入队经 onPlaySource
     val onlineModel: OnlineViewModel = viewModel(initializer = {
         val appContext = context.applicationContext
         OnlineViewModel(
@@ -132,6 +132,8 @@ fun LibraryScreen(
             progress = { ServiceLocator.trackDownloader(appContext).progressSnapshot() },
             downloadedKeys = { ServiceLocator.trackDownloader(appContext).downloadedKeys() },
             reconcileDownloads = { ServiceLocator.trackDownloader(appContext).reconcilePending() },
+            cancelDownload = { key -> ServiceLocator.trackDownloader(appContext).cancel(key) },
+            deleteDownloaded = { key -> ServiceLocator.trackDownloader(appContext).deleteDownloaded(key) },
         )
     })
     val state by model.state.collectAsStateWithLifecycle()

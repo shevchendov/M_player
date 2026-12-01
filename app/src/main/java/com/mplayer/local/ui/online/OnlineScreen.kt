@@ -48,7 +48,8 @@ private const val TOAST_DISPLAY_MS = 2000L
  * - 搜索模式(Jamendo/自定义):搜索框(样式对齐 LibraryScreen)+ 结果列表
  *   (TrackRow 风格纯文字行,canLoadMore 时列表尾「加载更多」);
  * - 行尾三态(仅 canDownload 源,优先级 下载中 > 已下载 > 默认):
- *   ⬇ 未下载(可点)→ 百分比 下载中(不可点)→ ✓ 已下载(不可点,弱化灰,持久登记表);
+ *   ⬇ 未下载(可点下载)→ 百分比 下载中(可点,双击确认取消下载)→
+ *   ✓ 已下载(可点,双击确认删除文件;弱化灰,持久登记表);
  * - 浏览模式(WebDAV):当前路径标题 +「↑」上级 + 条目列表(目录行尾「/」,文件点按播放);
  * - 进度轮询:在线页前台每秒经 [OnlineViewModel.refreshProgress] 拉一次系统下载器快照,
  *   离开本组合即自动取消(VM 与下载器仍持有真相,重新进入自动接管);
@@ -205,6 +206,8 @@ private fun SearchPane(state: OnlineUiState, model: OnlineViewModel) {
                         downloaded = key in state.downloadedKeys,
                         onClick = { model.playAt(i) },
                         onDownload = { model.downloadAt(i) },
+                        onCancelTap = { model.cancelTap(key) },
+                        onDownloadedTap = { model.downloadedTap(key) },
                     )
                     HorizontalRule()
                 }
@@ -281,6 +284,8 @@ private fun BrowsePane(state: OnlineUiState, model: OnlineViewModel) {
                         downloaded = entry.path in state.downloadedKeys,
                         onClick = { model.openEntry(entry) },
                         onDownload = { model.downloadAt(i) },
+                        onCancelTap = { model.cancelTap(entry.path) },
+                        onDownloadedTap = { model.downloadedTap(entry.path) },
                     )
                     HorizontalRule()
                 }
@@ -291,8 +296,10 @@ private fun BrowsePane(state: OnlineUiState, model: OnlineViewModel) {
 
 /**
  * 在线曲目行(TrackRow 风格纯文字):序号 + 标题/艺术家。行尾三态(优先级 下载中 > 已下载 > 默认):
- * - [progressPercent] 非空 = 下载中:48dp 热区替换为等宽百分比文本且**不可点击**(防重复入队);
- * - 否则 [downloaded] = 已下载:48dp 盒子居中 [CheckIcon](弱化灰,**不可点击**,登记表持久);
+ * - [progressPercent] 非空 = 下载中:48dp 热区为等宽百分比文本,**可点击取消**
+ *   (双击确认,见 [OnlineViewModel.cancelTap] —— 第一击武装,3 秒内第二击执行);
+ * - 否则 [downloaded] = 已下载:48dp 盒子居中 [CheckIcon](弱化灰,**可点击删除**,
+ *   双击确认,见 [OnlineViewModel.downloadedTap];登记表持久);
  * - 否则默认:⬇ 下载键(纯矢量图标)仅 canDownload 源显示。
  * 固定 48dp 盒子保持行高稳定(标题列 weight(1f) 吸收宽度,无位移)。
  */
@@ -305,6 +312,8 @@ private fun OnlineTrackRow(
     downloaded: Boolean,
     onClick: () -> Unit,
     onDownload: () -> Unit,
+    onCancelTap: () -> Unit,
+    onDownloadedTap: () -> Unit,
 ) {
     val c = MplayerTheme.colors
     Row(
@@ -327,9 +336,11 @@ private fun OnlineTrackRow(
         if (canDownload) {
             when {
                 progressPercent != null -> {
-                    // 下载中:等宽百分比,不可点击;48dp 盒子尺寸不变,行高/热区稳定
+                    // 下载中:等宽百分比,可点击取消(双击确认);48dp 盒子尺寸不变,行高/热区稳定
                     Box(
-                        modifier = Modifier.size(MinTouchSize),
+                        modifier = Modifier
+                            .size(MinTouchSize)
+                            .clickable(onClick = onCancelTap),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
@@ -341,9 +352,11 @@ private fun OnlineTrackRow(
                 }
 
                 downloaded -> {
-                    // 已下载:对勾弱化灰、不可点(登记表持久,防重复下载浪费空间)
+                    // 已下载:对勾弱化灰,可点击删除(双击确认,防误触)
                     Box(
-                        modifier = Modifier.size(MinTouchSize),
+                        modifier = Modifier
+                            .size(MinTouchSize)
+                            .clickable(onClick = onDownloadedTap),
                         contentAlignment = Alignment.Center,
                     ) {
                         CheckIcon(color = c.inkDim, size = 16.dp)
@@ -368,8 +381,8 @@ private fun OnlineTrackRow(
 
 /**
  * 目录/文件条目行:目录行尾「/」整行下钻;文件点按播放。行尾三态语义同 [OnlineTrackRow]:
- * [progressPercent] 非空 = 下载中(百分比、不可点),[downloaded] = 已下载(✓ 弱化灰、不可点),
- * 否则默认 ⬇ 下载键。
+ * [progressPercent] 非空 = 下载中(百分比、可点击取消),[downloaded] = 已下载(✓ 弱化灰、
+ * 可点击删除),否则默认 ⬇ 下载键。
  */
 @Composable
 private fun OnlineEntryRow(
@@ -379,6 +392,8 @@ private fun OnlineEntryRow(
     downloaded: Boolean,
     onClick: () -> Unit,
     onDownload: () -> Unit,
+    onCancelTap: () -> Unit,
+    onDownloadedTap: () -> Unit,
 ) {
     val c = MplayerTheme.colors
     Row(
@@ -398,9 +413,11 @@ private fun OnlineEntryRow(
         if (!entry.isDirectory && canDownload) {
             when {
                 progressPercent != null -> {
-                    // 下载中:等宽百分比,不可点击;48dp 盒子尺寸不变,行高/热区稳定
+                    // 下载中:等宽百分比,可点击取消(双击确认);48dp 盒子尺寸不变,行高/热区稳定
                     Box(
-                        modifier = Modifier.size(MinTouchSize),
+                        modifier = Modifier
+                            .size(MinTouchSize)
+                            .clickable(onClick = onCancelTap),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
@@ -412,9 +429,11 @@ private fun OnlineEntryRow(
                 }
 
                 downloaded -> {
-                    // 已下载:对勾弱化灰、不可点(登记表持久,防重复下载浪费空间)
+                    // 已下载:对勾弱化灰,可点击删除(双击确认,防误触)
                     Box(
-                        modifier = Modifier.size(MinTouchSize),
+                        modifier = Modifier
+                            .size(MinTouchSize)
+                            .clickable(onClick = onDownloadedTap),
                         contentAlignment = Alignment.Center,
                     ) {
                         CheckIcon(color = c.inkDim, size = 16.dp)

@@ -16,11 +16,13 @@ import kotlinx.serialization.json.Json
  * 与 [com.mplayer.local.data.source.SourceConfigStore] 同款载体(登记表是纯增强,零新依赖);
  * 已下载/分表各存一个 JSON 键,整表读写替换,条目量级 = 下载曲数,无性能顾虑。
  *
- * 线程模型:登记写入来自完成广播(主线程)与进度快照(IO 线程),pending 写入来自入队(IO);
- * 全部公开方法走单锁串行,防「读-改-写-持久化」并发丢更新。
+ * 线程模型:登记写入来自完成广播(主线程)、进度快照(IO)、对账补录(IO)、取消/删除清理(IO)
+ * 等多路并发写方;全部公开方法(含读改写复合操作)走**单锁串行**,
+ * 防「读-改-写-持久化」并发丢更新(锁对象为实例内 [lock],非 Mutex —— 广播接收器不可挂起)。
  *
  * 懒清理:[downloadedKeys] 逐条校验 File(path).exists() —— 文件被用户经系统文件管理器删除
- * → 剔除出返回集合并持久化移除,行尾自动恢复 ⬇ 可再次下载。
+ * → 剔除出返回集合并持久化移除,行尾自动恢复 ⬇ 可再次下载;
+ * [pathOf] 不做存在性校验(删除阶梯第一步自判),[remove]/[clearPending] 均幂等。
  */
 class DownloadRegistry(context: Context) {
 
@@ -73,6 +75,28 @@ class DownloadRegistry(context: Context) {
         if (map.isNotEmpty()) persist(KEY_PENDING, emptyMap())
         map
     }
+
+    /** 移除一条已下载登记(删除文件成功后的清理);key 不存在 = 幂等无操作。 */
+    fun remove(key: String) {
+        synchronized(lock) {
+            val map = load(KEY_DOWNLOADED)
+            if (map.remove(key) != null) persist(KEY_DOWNLOADED, map)
+        }
+    }
+
+    /** 移除一条 pending(取消下载后的收敛清理);key 不存在 = 幂等无操作。 */
+    fun clearPending(key: String) {
+        synchronized(lock) {
+            val map = load(KEY_PENDING)
+            if (map.remove(key) != null) persist(KEY_PENDING, map)
+        }
+    }
+
+    /**
+     * 查登记的本地路径(在线页删除阶梯第一步);未登记 → null。
+     * **不做文件存在性校验** —— 删除阶梯由调用方判定文件现状后走对应分支。
+     */
+    fun pathOf(key: String): String? = synchronized(lock) { load(KEY_DOWNLOADED)[key] }
 
     // ---------- 私有工具 ----------
 
