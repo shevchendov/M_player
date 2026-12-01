@@ -90,13 +90,16 @@ class PlaybackService : MediaSessionService() {
                     override fun onConnect(
                         session: MediaSession,
                         controller: MediaSession.ControllerInfo,
-                    ): MediaSession.ConnectionResult =
-                        if (controller.packageName == packageName) {
-                            // media3 1.11:无参 builder 按 session+controller 默认命令集放行
-                            MediaSession.ConnectionResult.AcceptedResultBuilder().build()
-                        } else {
-                            MediaSession.ConnectionResult.reject()
+                    ): MediaSession.ConnectionResult {
+                        if (controller.packageName != packageName) {
+                            return MediaSession.ConnectionResult.reject()
                         }
+                        // media3 1.11:必须用带参 builder —— 无参 ctor 授予的是
+                        // SessionCommands.EMPTY + Player.Commands.EMPTY(字节码核实),
+                        // 会导致本 app 的 MediaController 读不到 timeline、所有命令被拒
+                        // (「僵尸 controller」回归);带参版本继承 session 默认全量命令集
+                        return MediaSession.ConnectionResult.AcceptedResultBuilder(session).build()
+                    }
                 },
             )
             .build()
