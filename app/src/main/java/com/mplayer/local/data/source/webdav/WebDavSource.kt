@@ -1,6 +1,7 @@
 package com.mplayer.local.data.source.webdav
 
 import android.util.Base64
+import com.mplayer.local.common.TextCharsets
 import com.mplayer.local.data.source.BrowsableSource
 import com.mplayer.local.data.source.HttpTransport
 import com.mplayer.local.data.source.SourceConfigStore
@@ -53,7 +54,9 @@ class WebDavSource(
         if (response.code != HTTP_MULTI_STATUS) {
             throw SourceException("连接失败(HTTP ${response.code})")
         }
-        val entries = parseMultistatus(response.body.decodeToString())
+        // 评审修复(建议 10):multistatus XML 不能硬编码 UTF-8 解码 —— GBK 编码的
+        // WebDAV 服务器(老 NAS 固件)中文文件名会不可逆碎成 U+FFFD;与 S2 歌词同源问题
+        val entries = parseMultistatus(TextCharsets.decodeUtf8OrGbk(response.body))
         // 207 但没有任何 <response>(网关劫持页、空 multistatus 等)属于错误形态
         if (entries.isEmpty()) throw SourceException("解析失败")
         return toSourceEntries(entries, dirPath, url)
@@ -87,19 +90,22 @@ class WebDavSource(
     /** 同名 .lrc 文本;404/其他非 2xx/网络失败均静默返回 null(歌词缺失不是错误)。 */
     override suspend fun fetchLyrics(trackId: String): String? {
         requireConfigured()
+        val lrcUrl = toLrcUrl(trackId)
         val response = try {
             transport.execute(
                 HttpTransport.Request(
                     method = "GET",
-                    url = toLrcUrl(trackId),
-                    headers = buildHeaders(),
+                    url = lrcUrl,
+                    // 评审修复 A2:凭证只发给与配置主机同源的地址(防恶意 trackId 外带账密)
+                    headers = headersFor(lrcUrl),
                 ),
             )
         } catch (_: IOException) {
             return null
         }
         if (response.code !in 200..299) return null
-        return response.body.decodeToString()
+        // 评审修复 S2:必须在源内完成 GBK 降级,decodeToString() 会把 GBK 歌词不可逆毁成 U+FFFD
+        return TextCharsets.decodeUtf8OrGbk(response.body)
     }
 
     // ---------- multistatus 解析 ----------
@@ -204,6 +210,27 @@ class WebDavSource(
         if (user.isBlank() && pass.isBlank()) return emptyMap()
         val token = Base64.encodeToString("$user:$pass".toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
         return mapOf("Authorization" to "Basic $token")
+    }
+
+    /**
+     * 同源鉴权头(评审修复 A2):目标 [url] 与配置的 WebDAV 主机不同源时不带
+     * Authorization —— 歌词地址派生自 trackId(可能来自本地队列快照),不能盲发凭证。
+     * 同源口径与 ServiceLocator 一致:scheme+host+port 全等,默认端口归一,IPv6 去括号。
+     */
+    private fun headersFor(url: String): Map<String, String> {
+        if (!isSameOrigin(url, store.webDavUrl)) return emptyMap()
+        return buildHeaders()
+    }
+
+    /** scheme+host+port 同源判定;URL 解析失败(脏数据)一律视为不同源。 */
+    private fun isSameOrigin(a: String, b: String): Boolean {
+        val ua = runCatching { java.net.URL(a) }.getOrNull() ?: return false
+        val ub = runCatching { java.net.URL(b) }.getOrNull() ?: return false
+        if (ua.protocol != ub.protocol) return false
+        fun norm(u: java.net.URL): String =
+            u.host.lowercase().trim('[', ']') + ":" +
+                (if (u.port == -1) (if (u.protocol == "https") 443 else 80) else u.port)
+        return norm(ua) == norm(ub)
     }
 
     /** trackId(URL)最后一段换/加 .lrc 扩展名,其余部分原样保留(不做二次编码)。 */

@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
@@ -19,6 +21,27 @@ android {
 
     buildTypes {
         debug {
+        }
+        release {
+            // 评审修复(建议 14):release 签名配置 —— 密码/keystore 路径从 local.properties
+            // 读(不入 git);任一项缺失则跳过签名(装机调试用 debug 签名兜底,不阻塞构建)。
+            // 混淆暂不开(minify=false):收益需逐条 keep 规则验证,风险大于收益,另行专项。
+            val localProps = Properties().apply {
+                val f = rootProject.file("local.properties")
+                if (f.exists()) f.inputStream().use { load(it) }
+            }
+            val ksFile = localProps.getProperty("mplayer.release.keystore") ?: ""
+            val ksPass = localProps.getProperty("mplayer.release.keystore.password") ?: ""
+            val ksAlias = localProps.getProperty("mplayer.release.keystore.alias") ?: ""
+            if (ksFile.isNotEmpty() && ksPass.isNotEmpty() && ksAlias.isNotEmpty()) {
+                signingConfig = signingConfigs.create("release") {
+                    storeFile = rootProject.file(ksFile)
+                    storePassword = ksPass
+                    keyAlias = ksAlias
+                    keyPassword = ksPass
+                }
+            }
+            isMinifyEnabled = false
         }
     }
 

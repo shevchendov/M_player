@@ -1,6 +1,7 @@
 package com.mplayer.local.lyrics
 
 import com.mplayer.local.data.source.OnlineTrackId
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -20,9 +21,15 @@ class OnlineLyrics(private val fetch: suspend (sourceId: String, trackId: String
     suspend fun resolve(uri: String?): Lyrics? {
         if (uri == null || !uri.startsWith(ONLINE_URI_PREFIX)) return null
         val (sourceId, trackId) = OnlineTrackId.parseUri(uri) ?: return null
-        val text = runCatching {
+        // 评审修复(建议 12):取消必须原样上抛 —— runCatching 会把 CancellationException
+        // 一并吞成 null,破坏结构化取消(已取消的协程看似正常完成)
+        val text = try {
             withContext(Dispatchers.IO) { fetch(sourceId, trackId) }
-        }.getOrNull() ?: return null
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        } ?: return null
         return lyricsFromText(text)
     }
 

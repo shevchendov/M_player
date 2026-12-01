@@ -1,8 +1,6 @@
 package com.mplayer.local.lyrics
 
-import java.nio.ByteBuffer
-import java.nio.charset.CharacterCodingException
-import java.nio.charset.CodingErrorAction
+import com.mplayer.local.common.TextCharsets
 
 data class LrcLine(val timeMs: Long, val text: String)
 
@@ -75,17 +73,7 @@ object LrcParser {
         return sorted.subList(first, last + 1)
     }
 
-    /** 字节层解码:UTF-8 严格校验失败按 GBK(LyricsResolver 复用);剥 UTF-8 BOM(终审 I4)。 */
-    fun decode(raw: ByteArray): String {
-        return try {
-            Charsets.UTF_8.newDecoder()
-                .onMalformedInput(CodingErrorAction.REPORT)
-                .onUnmappableCharacter(CodingErrorAction.REPORT)
-                .decode(ByteBuffer.wrap(raw))
-                .toString()
-                .removePrefix("\uFEFF")
-        } catch (_: CharacterCodingException) {
-            String(raw, charset("GBK")).removePrefix("\uFEFF")
-        }
-    }
+    /** 字节层解码:UTF-8 严格校验失败按 GBK(LyricsResolver 复用);剥 UTF-8 BOM(终审 I4)。
+     *  实现收敛到 [TextCharsets] 单一实现(评审修复 S2:音源侧共用同一降级逻辑)。 */
+    fun decode(raw: ByteArray): String = TextCharsets.decodeUtf8OrGbk(raw)
 }

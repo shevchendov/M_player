@@ -16,7 +16,10 @@ object MediaStoreScanner {
     private const val MIN_DURATION_MS = 30_000L
 
     fun scan(context: Context): List<ScanItem> {
-        val collection = MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
+        // 评审修复(提示级):VOLUME_EXTERNAL 常量属 InlinedApi(字段 API 29 起声明,但其
+        // final String 值会内联进字节码,26~28 运行时同样有效)—— 改用等值字面量 "external"
+        // 消除 lint 告警,运行行为不变
+        val collection = MediaStore.Audio.Media.getContentUri("external")
         val relativePathColName = MediaStore.Audio.Media.RELATIVE_PATH
         val projection = buildList {
             add(MediaStore.Audio.Media._ID)

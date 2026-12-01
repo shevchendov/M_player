@@ -1,7 +1,7 @@
 package com.mplayer.local.playback
 
 import android.content.Context
-import android.net.Uri
+import androidx.core.net.toUri
 
 /**
  * 恢复时 uri 可读性探测:
@@ -15,9 +15,10 @@ class AndroidUriReadable(context: Context) : UriReadable {
     override fun canRead(uri: String): Boolean {
         val scheme = uri.substringBefore(':', "").lowercase()
         return when (scheme) {
+            // 评审修复(建议 9):openInputStream 可能返回 null 而不抛(Javadoc 明示),
+            // 原写法 ?.close() 吞掉 null 后无条件 true,坏条目误判可读
             "content", "file" -> runCatching {
-                resolver.openInputStream(Uri.parse(uri))?.close()
-                true
+                resolver.openInputStream(uri.toUri())?.use { } != null
             }.getOrDefault(false)
             else -> true
         }

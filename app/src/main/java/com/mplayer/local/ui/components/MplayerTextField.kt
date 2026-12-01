@@ -2,6 +2,7 @@ package com.mplayer.local.ui.components
 
 import androidx.compose.foundation.interaction.FocusInteraction
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
@@ -9,6 +10,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import com.mplayer.local.ui.theme.MplayerTheme
@@ -62,6 +64,13 @@ fun MplayerTextField(
         label = label,
         visualTransformation =
             if (password) PasswordVisualTransformation() else VisualTransformation.None,
+        // 评审修复 A10:密码型关闭联想/学习并声明 Password 键盘语义 —— 遮蔽视觉
+        // 之外防第三方输入法把密码当普通文本参与云联想
+        keyboardOptions = KeyboardOptions(
+            keyboardType = if (password) KeyboardType.Password else KeyboardType.Text,
+            // 新构造参数 autoCorrectEnabled:Boolean?(null = 平台默认);密码显式关
+            autoCorrectEnabled = if (password) false else null,
+        ),
         interactionSource = interactions,
         colors = TextFieldDefaults.colors(
             focusedContainerColor = c.paper,

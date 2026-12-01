@@ -32,8 +32,8 @@ fun MiniPlayerBar(
     artist: String?,
     isPlaying: Boolean,
     onTogglePlayPause: () -> Unit,
-    onOpen: () -> Unit = {},
     modifier: Modifier = Modifier,
+    onOpen: () -> Unit = {},
 ) {
     val c = MplayerTheme.colors
     Column(

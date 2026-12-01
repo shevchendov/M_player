@@ -1,5 +1,6 @@
 package com.mplayer.local.data.source.custom
 
+import com.mplayer.local.common.TextCharsets
 import com.mplayer.local.data.source.HttpTransport
 import com.mplayer.local.data.source.SearchableSource
 import com.mplayer.local.data.source.SourceConfigStore
@@ -94,7 +95,11 @@ class CustomApiSource(
      */
     private fun parseGenericSearch(body: String): List<SourceTrack> =
         try {
-            Json.parseToJsonElement(body).jsonArray.map { parseGenericTrack(it.jsonObject) }
+            // 评审修复(建议 11):过滤空 trackId 的脏条目 —— 服务端脏数据会让
+            // /url?id= 空参请求,用户点播恒报「该曲目不可播放」且无从排查
+            Json.parseToJsonElement(body).jsonArray
+                .map { parseGenericTrack(it.jsonObject) }
+                .filter { it.trackId.isNotBlank() }
         } catch (e: SerializationException) {
             throw SourceException("解析失败", e)
         } catch (e: IllegalArgumentException) {
@@ -126,7 +131,8 @@ class CustomApiSource(
             if (code != null && code != NETEASE_OK_CODE) throw SourceException("搜索失败")
             val songs = root["result"]?.jsonObject?.get("songs")?.jsonArray
                 ?: throw SourceException("搜索失败")
-            songs.map { parseNeteaseSong(it.jsonObject) }
+            // 评审修复(建议 11):过滤空 trackId 的脏条目(同 GENERIC)
+            songs.map { parseNeteaseSong(it.jsonObject) }.filter { it.trackId.isNotBlank() }
         } catch (e: SerializationException) {
             throw SourceException("解析失败", e)
         } catch (e: IllegalArgumentException) {
@@ -202,7 +208,7 @@ class CustomApiSource(
             throw SourceException("网络错误", e)
         }
         if (response.code !in 200..299) throw SourceException("$failureMessage(HTTP ${response.code})")
-        return response.body.decodeToString()
+        return TextCharsets.decodeUtf8OrGbk(response.body)
     }
 
     private fun requireConfigured() {

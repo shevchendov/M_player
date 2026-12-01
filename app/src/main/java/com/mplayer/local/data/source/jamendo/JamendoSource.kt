@@ -1,5 +1,6 @@
 package com.mplayer.local.data.source.jamendo
 
+import com.mplayer.local.common.TextCharsets
 import com.mplayer.local.data.source.HttpTransport
 import com.mplayer.local.data.source.SearchableSource
 import com.mplayer.local.data.source.SourceConfigStore
@@ -277,7 +278,7 @@ class JamendoSource(
             throw SourceException("网络错误", e)
         }
         if (response.code !in 200..299) throw SourceException("$failureMessage(HTTP ${response.code})")
-        return response.body.decodeToString()
+        return TextCharsets.decodeUtf8OrGbk(response.body)
     }
 
     private fun requireConfigured() {

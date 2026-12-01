@@ -51,8 +51,8 @@ fun activeLineIndex(lines: List<LrcLine>, positionMs: Long): Int {
 fun LyricsPane(
     lyrics: Lyrics?,
     positionMs: Long,
-    isPlaying: Boolean = false,
     modifier: Modifier = Modifier,
+    isPlaying: Boolean = false,
 ) {
     val c = MplayerTheme.colors
     Box(modifier.fillMaxSize()) {

@@ -29,6 +29,7 @@ import java.util.concurrent.CountDownLatch
  * 的 test() 全程同步执行,断言可直接跟在调用后。
  */
 @RunWith(RobolectricTestRunner::class)
+@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 class SettingsViewModelTest {
 
     /**

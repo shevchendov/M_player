@@ -89,6 +89,13 @@ object ServiceLocator {
                     resolve = { sourceId, trackId ->
                         sourceManager(appContext).resolvePlayUrlFor(sourceId, trackId)
                     },
+                    // 评审修复(播放 401):直链播放附 per-request 鉴权头 —— 复用与下载/歌词
+                    // 相同的同源校验口径,凭证只发配置的 WebDAV 主机
+                    httpRequestHeadersFor = { sourceId, url ->
+                        webDavAuthHeader(appContext, sourceId, url)
+                            ?.let { mapOf("Authorization" to it) }
+                            ?: emptyMap()
+                    },
                 ).also { onlineUriResolver = it }
             }
         }
@@ -105,7 +112,9 @@ object ServiceLocator {
                 TrackDownloader(
                     context = appContext,
                     manager = sourceManager(appContext),
-                    authHeaderFor = { sourceId -> webDavAuthHeader(appContext, sourceId) },
+                    authHeaderFor = { sourceId, url ->
+                        webDavAuthHeader(appContext, sourceId, url)
+                    },
                     registry = downloadRegistry(appContext),
                 ).also { trackDownloader = it }
             }
@@ -118,10 +127,16 @@ object ServiceLocator {
                 ?: DownloadRegistry(context.applicationContext).also { downloadRegistry = it }
         }
 
-    /** WebDAV 源的 Basic 鉴权头(与 WebDavSource 同规则:账密均空 = 未配置 → null);其余源不带头。 */
-    private fun webDavAuthHeader(appContext: Context, sourceId: String): String? {
+    /**
+     * WebDAV 源的 Basic 鉴权头(与 WebDavSource 同规则:账密均空 = 未配置 → null);其余源不带头。
+     * 评审修复 A2:**目标 URL 必须与配置的 WebDAV 主机同源才发放凭证** ——
+     * 否则恶意/被篡改的 trackId(队列快照恢复等途径)会把 NAS 账密打到任意主机。
+     * 同源口径:scheme + host + port 全等(默认端口归一化、IPv6 字面量去括号)。
+     */
+    private fun webDavAuthHeader(appContext: Context, sourceId: String, url: String): String? {
         if (sourceId != WEBDAV_SOURCE_ID) return null
         val store = sourceConfigStore(appContext)
+        if (!isSameOrigin(url, store.webDavUrl)) return null
         val user = store.webDavUser
         val password = store.webDavPassword
         if (user.isBlank() && password.isBlank()) return null
@@ -130,6 +145,18 @@ object ServiceLocator {
             Base64.NO_WRAP,
         )
         return "Basic $token"
+    }
+
+    /** scheme+host+port 同源判定;URL 解析失败(脏 trackId)一律视为不同源。 */
+    internal fun isSameOrigin(a: String, b: String): Boolean {
+        val ua = runCatching { java.net.URL(a) }.getOrNull() ?: return false
+        val ub = runCatching { java.net.URL(b) }.getOrNull() ?: return false
+        if (ua.protocol != ub.protocol) return false
+        // host 统一小写并去 IPv6 括号;默认端口(http=80/https=443)归一化
+        fun norm(u: java.net.URL): String =
+            u.host.lowercase().trim('[', ']') + ":" +
+                (if (u.port == -1) (if (u.protocol == "https") 443 else 80) else u.port)
+        return norm(ua) == norm(ub)
     }
 
     private const val WEBDAV_SOURCE_ID = "webdav"

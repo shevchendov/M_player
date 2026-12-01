@@ -97,4 +97,33 @@ class OnlineUriResolverTest {
             assertTrue(e.cause is SourceException)
         }
     }
+
+    @Test
+    fun http_request_headers_attached_on_fresh_and_cached_paths() {
+        // 评审修复(播放 401)回归:直链 DataSpec 附 per-request 头;缓存命中路径同样附带
+        val headersFor = { _: String, url: String ->
+            if (url.startsWith("https://nas")) mapOf("Authorization" to "Basic abc") else emptyMap()
+        }
+        val resolver = OnlineUriResolver(
+            resolve = { _, _ -> "https://nas.example.com/dav/42.mp3" },
+            httpRequestHeadersFor = headersFor,
+        )
+        val pseudo = spec(OnlineTrackId.pseudoUri("webdav", "42"))
+
+        val first = resolver.resolveDataSpec(pseudo)
+        assertEquals("Basic abc", first.httpRequestHeaders["Authorization"])
+
+        val cached = resolver.resolveDataSpec(pseudo) // 第二次走缓存
+        assertEquals("Basic abc", cached.httpRequestHeaders["Authorization"])
+    }
+
+    @Test
+    fun no_headers_for_non_same_origin_url_and_local_uri_untouched() {
+        val resolver = OnlineUriResolver(
+            resolve = { _, _ -> "https://jamendo.example.com/42.mp3" },
+            httpRequestHeadersFor = { _, _ -> emptyMap() }, // 模拟非同源:实现方拒发凭证
+        )
+        val out = resolver.resolveDataSpec(spec(OnlineTrackId.pseudoUri("webdav", "42")))
+        assertTrue(out.httpRequestHeaders.isEmpty())
+    }
 }

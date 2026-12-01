@@ -3,7 +3,6 @@ package com.mplayer.local.ui.library
 import android.Manifest
 import android.app.Activity
 import android.content.pm.PackageManager
-import android.net.Uri
 import android.os.Build
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
@@ -41,6 +40,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.core.net.toUri
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.mplayer.local.ServiceLocator
@@ -414,7 +414,7 @@ private fun LibrarySongList(
         if (deleteInFlight) return // M2:上一笔删除未了结,吞掉重复点按
         // sourceUri 由扫描器按 MediaStore 行构造(content://media/...),解析失败 = 脏行,
         // 走失败分支(尚未进入删除流程,不置 in-flight 位)
-        val uri = runCatching { Uri.parse(track.sourceUri) }.getOrNull() ?: return toast("删除失败")
+        val uri = runCatching { track.sourceUri.toUri() }.getOrNull() ?: return toast("删除失败")
         deleteInFlight = true
         val deleter = SongDeleter(context.contentResolver)
         scope.launch {

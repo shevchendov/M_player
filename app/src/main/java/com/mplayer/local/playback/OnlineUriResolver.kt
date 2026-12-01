@@ -1,6 +1,6 @@
 package com.mplayer.local.playback
 
-import android.net.Uri
+import androidx.core.net.toUri
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.ResolvingDataSource
@@ -25,6 +25,14 @@ import java.util.concurrent.ConcurrentHashMap
 @androidx.annotation.OptIn(UnstableApi::class)
 class OnlineUriResolver(
     private val resolve: suspend (sourceId: String, trackId: String) -> String,
+    /**
+     * 直链请求头注入(评审修复「播放 401」):WebDAV 直链播放需要 Basic Authorization,
+     * DefaultHttpDataSource.Factory 的默认头是**全局**的——会把凭证发给 Jamendo 等非
+     * 配置主机。改走 [DataSpec.httpRequestHeaders] per-request 注入,由实现方做同源
+     * 校验(仅对配置的 WebDAV 主机发放凭证,与下载/歌词链路的 A2 口径一致)。
+     */
+    private val httpRequestHeadersFor: (sourceId: String, url: String) -> Map<String, String> =
+        { _, _ -> emptyMap() },
     private val now: () -> Long = System::currentTimeMillis,
 ) : ResolvingDataSource.Resolver {
 
@@ -41,16 +49,24 @@ class OnlineUriResolver(
 
         val cached = cache[key]
         if (cached != null && now() - cached.fetchedAtMs < TTL_MS) {
-            return dataSpec.buildUpon().setUri(Uri.parse(cached.url)).build()
+            return withUriAndHeaders(dataSpec, sourceId, cached.url)
         }
 
         return try {
             val url = runBlocking { resolve(sourceId, trackId) }
             cache[key] = CacheEntry(url, now())
-            dataSpec.buildUpon().setUri(Uri.parse(url)).build()
+            withUriAndHeaders(dataSpec, sourceId, url)
         } catch (e: Exception) {
             throw IOException("在线直链解析失败:${e.message}", e)
         }
+    }
+
+    /** 换直链 + 按同源校验结果附 per-request 头(命中缓存与新鲜解析共用)。 */
+    private fun withUriAndHeaders(dataSpec: DataSpec, sourceId: String, url: String): DataSpec {
+        val builder = dataSpec.buildUpon().setUri(url.toUri())
+        val headers = httpRequestHeadersFor(sourceId, url)
+        if (headers.isNotEmpty()) builder.setHttpRequestHeaders(headers)
+        return builder.build()
     }
 
     /** 音源设置变更后调用(T7):失效全部直链缓存。 */

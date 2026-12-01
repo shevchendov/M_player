@@ -63,6 +63,43 @@ class DaoTest {
     }
 
     @Test
+    fun upsert_changed_track_keeps_playlist_entries() = runTest {
+        // 评审修复 S1 回归:原 REPLACE 在主键冲突时「删旧行+插新行」,
+        // 外键级联会静默清空该曲目在所有歌单中的条目;新 upsert 走 UPDATE 必须保留。
+        val trackDao = db.trackDao()
+        trackDao.upsertAll(listOf(track("uri-1")))
+        val trackId = trackDao.listAll().single().id
+        val playlistId = db.playlistDao().insert(PlaylistEntity(name = "我的歌单", createdAt = 1L))
+        db.playlistEntryDao().insertAll(listOf(PlaylistEntryEntity(playlistId, trackId, 0)))
+
+        // 曲目字段变化(重打标签/时长变化)再次刷新
+        trackDao.upsertAll(listOf(track("uri-1").copy(title = "新标题", durationMs = 200_000)))
+
+        val entries = db.playlistEntryDao().entriesFor(playlistId)
+        assertEquals(1, entries.size)
+        assertEquals(trackId, entries.single().trackId)
+        val row = trackDao.listAll().single()
+        assertEquals("新标题", row.title)
+        assertEquals(200_000L, row.durationMs)
+        assertEquals(trackId, row.id) // 保留原 id,歌单引用不断链
+    }
+
+    @Test
+    fun upsert_zero_id_same_uri_updates_in_place() = runTest {
+        // id=0(调用方不知道主键)+ uri 已存在:必须更新旧行而非插入新行,
+        // 且旧行 id 保持稳定(与 REPLACE 的「删旧插新换 id」差异,歌单引用更安全)
+        val trackDao = db.trackDao()
+        trackDao.upsertAll(listOf(track("uri-1")))
+        val oldId = trackDao.listAll().single().id
+        trackDao.upsertAll(listOf(track("uri-1").copy(title = "t-updated")))
+
+        val rows = trackDao.listAll()
+        assertEquals(1, rows.size)
+        assertEquals(oldId, rows.single().id)
+        assertEquals("t-updated", rows.single().title)
+    }
+
+    @Test
     fun reconcileDelete_removes_given_ids() = runTest {
         val dao = db.trackDao()
         dao.upsertAll(listOf(track("uri-1"), track("uri-2")))

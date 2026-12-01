@@ -2,8 +2,10 @@ package com.mplayer.local.ui.settings
 
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -19,6 +21,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mplayer.local.data.source.custom.CustomApiProfile
+import com.mplayer.local.ui.components.BottomListPadding
 import com.mplayer.local.ui.components.MplayerTextField
 import com.mplayer.local.ui.components.TapText
 import com.mplayer.local.ui.theme.HorizontalRule
@@ -134,6 +137,19 @@ fun SettingsScreen(
             )
         }
 
+        // 评审修复 A4:http:// 明文传输风险一次性提示
+        val hint = state.cleartextHint
+        if (hint != null) {
+            Text(
+                text = hint,
+                style = MplayerType.sectionTab,
+                color = c.inkDim,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+            )
+        }
+
         // 底部:保存 + 已保存反馈
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
@@ -157,6 +173,9 @@ fun SettingsScreen(
                 )
             }
         }
+
+        // 评审修复 S3:底部留白,避免迷你播放条遮挡「保存」(对齐曲库/歌单/在线列表页)
+        Spacer(Modifier.height(BottomListPadding))
     }
 }
 

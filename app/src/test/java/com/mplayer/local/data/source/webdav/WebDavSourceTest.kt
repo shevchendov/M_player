@@ -28,6 +28,7 @@ class WebDavSourceTest {
     private class FakeTransport : HttpTransport {
         val requests = mutableListOf<HttpTransport.Request>()
         private val scripts = mutableMapOf<Pair<String, String>, Pair<Int, String>>()
+        private val scriptsBytes = mutableMapOf<Pair<String, String>, Pair<Int, ByteArray>>()
         var failWith: IOException? = null
 
         /** 注册脚本:method+URL 完全相等才命中,避免子串匹配的次序陷阱。 */
@@ -35,9 +36,17 @@ class WebDavSourceTest {
             scripts[method to url] = code to body
         }
 
+        /** 注册原始字节脚本(GBK 歌词等非 UTF-8 响应)。 */
+        fun scriptBytes(method: String, url: String, code: Int, body: ByteArray) {
+            scriptsBytes[method to url] = code to body
+        }
+
         override fun execute(request: HttpTransport.Request): HttpTransport.Response {
             requests += request
             failWith?.let { throw it }
+            scriptsBytes[request.method to request.url]?.let { (code, body) ->
+                return HttpTransport.Response(code = code, body = body)
+            }
             val (code, body) = scripts[request.method to request.url]
                 ?: error("未配置响应脚本:${request.method} ${request.url}")
             return HttpTransport.Response(code = code, body = body.toByteArray(Charsets.UTF_8))
@@ -206,6 +215,31 @@ class WebDavSourceTest {
     }
 
     @Test
+    fun browse_gbk_encoded_body_decodes_chinese_names() = runTest {
+        // 评审修复(建议 10)回归:GBK 编码服务器返回 href 含**未转义**原生 GBK 中文字节,
+        // 硬编码 UTF-8 解码会碎成 U+FFFD;应经 GBK 降级正确还原
+        val gbkXml = """
+            <?xml version="1.0" encoding="GB2312"?>
+            <D:multistatus xmlns:D="DAV:">
+              <D:response>
+                <D:href>/music/华语/</D:href>
+                <D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat>
+              </D:response>
+            </D:multistatus>
+        """.trimIndent()
+        transport.scriptBytes(
+            "PROPFIND",
+            "${BASE_URL}/",
+            207,
+            gbkXml.toByteArray(java.nio.charset.Charset.forName("GBK")),
+        )
+
+        val entries = source.browse("")
+
+        assertEquals(listOf(SourceEntry(name = "华语", isDirectory = true, path = "/华语/")), entries)
+    }
+
+    @Test
     fun not_configured_throws_before_any_request() = runTest {
         store.webDavUrl = ""
         assertFalse(source.isConfigured)
@@ -279,6 +313,17 @@ class WebDavSourceTest {
         transport.script("GET", lrcUrl, 200, "lyric")
 
         assertEquals("lyric", source.fetchLyrics(trackId))
+    }
+
+    @Test
+    fun fetchLyrics_gbk_bytes_decode_correctly() = runTest {
+        // 评审修复 S2 回归:GBK 编码 .lrc 必须在源内完成降级,
+        // decodeToString()(UTF-8 宽松)会把整段中文毁成 U+FFFD 且不可逆
+        val trackId = source.buildFileUrl("/晴天.mp3")
+        val gbkText = "[00:01.00]晴天歌词".toByteArray(charset("GBK"))
+        transport.scriptBytes("GET", "${BASE_URL}/%E6%99%B4%E5%A4%A9.lrc", 200, gbkText)
+
+        assertEquals("[00:01.00]晴天歌词", source.fetchLyrics(trackId))
     }
 
     @Test

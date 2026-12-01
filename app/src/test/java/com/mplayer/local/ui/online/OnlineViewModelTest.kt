@@ -39,6 +39,7 @@ import org.robolectric.RobolectricTestRunner
  * 暂停/续传/删除:假 pause/download/delete 注入 + 超时注入,覆盖守卫/执行/超时解除。
  */
 @RunWith(RobolectricTestRunner::class)
+@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 class OnlineViewModelTest {
 
     /** 可搜索假源:按页回放脚本结果;[error] 非空即失败形态,[calls] 记录 (query, page)。 */

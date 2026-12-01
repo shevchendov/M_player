@@ -242,11 +242,12 @@ class TrackDownloaderTest {
     }
 
     /** 镜像生产闭包语义:仅 webdav 返回固定 Basic 头,其余源 null。 */
-    private val webDavAuth: (String) -> String? = { if (it == "webdav") FAKE_BASIC else null }
+    private val webDavAuth: (String, String) -> String? =
+        { sourceId, _ -> if (sourceId == "webdav") FAKE_BASIC else null }
 
     private fun downloader(
         transport: DownloadTransport = FakeTransport(),
-        auth: (String) -> String? = webDavAuth,
+        auth: (String, String) -> String? = webDavAuth,
         scan: ((Array<String>) -> Unit)? = { },
     ): TrackDownloader = TrackDownloader(
         context = context,
@@ -332,7 +333,7 @@ class TrackDownloaderTest {
     fun partial_response_206_appends_at_offset() = runTest {
         source.downloadUrl = "https://dl.example.com/partial206.mp3"
         // 播种 100 字节断点("A"×100):模拟上一轮下载到 100 字节时被暂停
-        val transport = FakeTransport(FakeConnection(206, 3, ScriptedStream("BCD")))
+        val transport = FakeTransport(FakeConnection(206, AUDIO_BODY.length.toLong(), ScriptedStream(AUDIO_BODY)))
         val downloader = downloader(transport = transport)
         downloader.partialFile("webdav:42").apply {
             parentFile?.mkdirs()
@@ -344,7 +345,7 @@ class TrackDownloaderTest {
 
         // Range 从断点起;206 = 续传命中 → 追加不截断
         assertEquals(100L, transport.calls.single().rangeFrom)
-        assertEquals("A".repeat(100) + "BCD", finalPublicFile("partial206.mp3").readText())
+        assertEquals("A".repeat(100) + AUDIO_BODY, finalPublicFile("partial206.mp3").readText())
     }
 
     @Test
@@ -352,7 +353,7 @@ class TrackDownloaderTest {
     fun plain_200_truncates_stale_partial_instead_of_appending() = runTest {
         source.downloadUrl = "https://dl.example.com/plain200.mp3"
         // 服务器忽略 Range(200):若续拼断点将损坏文件 —— 必须全量重下(评审 A1 腐坏守卫)
-        val transport = FakeTransport(FakeConnection(200, 3, ScriptedStream("BCD")))
+        val transport = FakeTransport(FakeConnection(200, AUDIO_BODY.length.toLong(), ScriptedStream(AUDIO_BODY)))
         val downloader = downloader(transport = transport)
         downloader.partialFile("webdav:42").apply {
             parentFile?.mkdirs()
@@ -363,7 +364,7 @@ class TrackDownloaderTest {
         awaitTerminal(downloader, "webdav:42", Phase.COMPLETED)
 
         assertEquals(100L, transport.calls.single().rangeFrom) // 请求照发,服务器说了算
-        assertEquals("BCD", finalPublicFile("plain200.mp3").readText()) // 无 "A" 前缀 = 未续拼
+        assertEquals(AUDIO_BODY, finalPublicFile("plain200.mp3").readText()) // 无 "A" 前缀 = 未续拼
     }
 
     @Test
@@ -384,14 +385,14 @@ class TrackDownloaderTest {
     @Test
     fun exact_read_completes_and_consumes_terminal_exactly_once() = runTest {
         source.downloadUrl = "https://dl.example.com/42.mp3"
-        val transport = FakeTransport(FakeConnection(200, 6, ScriptedStream("ABCDEF")))
+        val transport = FakeTransport(FakeConnection(200, AUDIO_BODY.length.toLong(), ScriptedStream(AUDIO_BODY)))
         val downloader = downloader(transport)
 
         downloader.download(track("webdav"), "webdav:42")
 
         val terminal = awaitTerminal(downloader, "webdav:42", Phase.COMPLETED)
-        assertEquals(6L, terminal.bytesSoFar)
-        assertEquals(6L, terminal.bytesTotal)
+        assertEquals(AUDIO_BODY.length.toLong(), terminal.bytesSoFar)
+        assertEquals(AUDIO_BODY.length.toLong(), terminal.bytesTotal)
         // 终态恰好回报一次:已除名,之后快照为空
         assertTrue(downloader.snapshot().isEmpty())
     }
@@ -399,7 +400,7 @@ class TrackDownloaderTest {
     @Test
     fun auth_header_passed_to_transport_only_for_configured_source() = runTest {
         source.downloadUrl = "https://dl.example.com/42.mp3"
-        val transport = FakeTransport(FakeConnection(200, 3, ScriptedStream("BCD")))
+        val transport = FakeTransport(FakeConnection(200, AUDIO_BODY.length.toLong(), ScriptedStream(AUDIO_BODY)))
         val downloader = downloader(transport = transport)
 
         downloader.download(track("webdav"), "webdav:42")
@@ -414,7 +415,7 @@ class TrackDownloaderTest {
         val jamendo = FakeSource("jamendo", "Jamendo")
         val jamendoManager = SourceManager(listOf(jamendo))
         jamendo.downloadUrl = "https://dl.example.com/42.mp3"
-        val transport = FakeTransport(FakeConnection(200, 3, ScriptedStream("BCD")))
+        val transport = FakeTransport(FakeConnection(200, AUDIO_BODY.length.toLong(), ScriptedStream(AUDIO_BODY)))
         val downloader = TrackDownloader(context, jamendoManager, webDavAuth, registry, transport)
 
         downloader.download(SourceTrack("jamendo", "42", "晴天"), "jamendo:42")
@@ -500,12 +501,12 @@ class TrackDownloaderTest {
         awaitTerminal(downloader, "webdav:42", Phase.FAILED) // 护栏兜底收敛为 FAILED(断点保留)
 
         // 第二发:同一 downloader(消费者必须还活着)换好实现 → 任务继续跑完
-        switchable.current = FakeTransport(FakeConnection(200, 3, ScriptedStream("BCD")))
+        switchable.current = FakeTransport(FakeConnection(200, AUDIO_BODY.length.toLong(), ScriptedStream(AUDIO_BODY)))
         source.downloadUrl = "https://dl.example.com/good.mp3"
         downloader.download(track("webdav"), "webdav:42") // FAILED 已被快照消费除名 → 可再入队
         awaitTerminal(downloader, "webdav:42", Phase.COMPLETED) // 消费者死了会在此超时
 
-        assertEquals("BCD", finalPublicFile("good.mp3").readText())
+        assertEquals(AUDIO_BODY, finalPublicFile("good.mp3").readText())
     }
 
     @Test
@@ -555,7 +556,7 @@ class TrackDownloaderTest {
         source.downloadUrl = "https://dl.example.com/copied26.mp3"
         val scanned = mutableListOf<String>()
         val downloader = downloader(
-            transport = FakeTransport(FakeConnection(200, 6, ScriptedStream("ABCDEF"))),
+            transport = FakeTransport(FakeConnection(200, AUDIO_BODY.length.toLong(), ScriptedStream(AUDIO_BODY))),
             scan = { scanned += it.single() },
         )
 
@@ -565,7 +566,7 @@ class TrackDownloaderTest {
         // <29:File API 直拷公共 Music/M_PLAYER,内容完整、断点已清、登记/扫描到位
         val public = finalPublicFile("copied26.mp3")
         assertTrue(public.exists())
-        assertEquals("ABCDEF", public.readText())
+        assertEquals(AUDIO_BODY, public.readText())
         assertEquals(public.absolutePath, registry.pathOf("webdav:42"))
         assertEquals(listOf(public.absolutePath), scanned)
         assertFalse(downloader.partialFile("webdav:42").exists())
@@ -579,7 +580,7 @@ class TrackDownloaderTest {
         source.downloadUrl = "https://dl.example.com/scoped34.mp3"
         val scanned = mutableListOf<String>()
         val downloader = downloader(
-            transport = FakeTransport(FakeConnection(200, 6, ScriptedStream("ABCDEF"))),
+            transport = FakeTransport(FakeConnection(200, AUDIO_BODY.length.toLong(), ScriptedStream(AUDIO_BODY))),
             scan = { scanned += it.single() },
         )
 
@@ -589,7 +590,7 @@ class TrackDownloaderTest {
         // >=29:MediaStore 插入(RELATIVE_PATH = Music/M_PLAYER)→ 输出流收到全量字节 → 回查 DATA 登记
         val expectedPath = "Music/M_PLAYER/scoped34.mp3"
         assertEquals(expectedPath, fakeMedia.rows[1L])
-        assertEquals("ABCDEF", mediaStream.toString("UTF-8"))
+        assertEquals(AUDIO_BODY, mediaStream.toString("UTF-8"))
         assertEquals(expectedPath, registry.pathOf("webdav:42"))
         assertEquals(listOf(expectedPath), scanned)
         assertFalse(downloader.partialFile("webdav:42").exists())
@@ -605,7 +606,7 @@ class TrackDownloaderTest {
             writeText("原始内容,不许覆盖")
         }
         val downloader = downloader(
-            transport = FakeTransport(FakeConnection(200, 6, ScriptedStream("ABCDEF"))),
+            transport = FakeTransport(FakeConnection(200, AUDIO_BODY.length.toLong(), ScriptedStream(AUDIO_BODY))),
         )
 
         downloader.download(track("webdav"), "webdav:42")
@@ -614,7 +615,7 @@ class TrackDownloaderTest {
         // 同名不覆盖(原 DownloadManager 行为):新文件加 -1 后缀,原文件原样
         val renamed = finalPublicFile("晴天-1.mp3")
         assertTrue(renamed.exists())
-        assertEquals("ABCDEF", renamed.readText())
+        assertEquals(AUDIO_BODY, renamed.readText())
         assertEquals("原始内容,不许覆盖", existing.readText())
         assertEquals(renamed.absolutePath, registry.pathOf("webdav:42"))
     }
@@ -774,6 +775,12 @@ class TrackDownloaderTest {
 
     private companion object {
         const val FAKE_BASIC = "Basic ZmFrZTpzZWNyZXQ="
+
+        /**
+         * 模拟真实音频体(评审修复 A8):≥512B 且非 HTML/JSON/XML 头,可过错误页黑名单 ——
+         * 真实音频不存在 3~6 字节的体量,fixture 必须对齐真实场景。
+         */
+        val AUDIO_BODY = "AUD" + "0".repeat(600)
 
         /** 假体首个插入行的确定性 URI(fake provider 的 nextId 从 1 起)。 */
         val FIRST_INSERT_URI: Uri = Uri.parse("content://media/external/audio/media/1")

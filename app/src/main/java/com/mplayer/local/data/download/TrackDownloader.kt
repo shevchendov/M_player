@@ -15,6 +15,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.net.URLDecoder
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -69,7 +70,8 @@ data class DownloadState(val phase: Phase, val bytesSoFar: Long, val bytesTotal:
 class TrackDownloader(
     context: Context,
     private val manager: SourceManager,
-    private val authHeaderFor: (String) -> String? = { null },
+    /** 鉴权头注入缝(评审修复 A2):sourceId + 目标 URL —— 实现方据此做同源校验后再发凭证。 */
+    private val authHeaderFor: (String, String) -> String? = { _, _ -> null },
     /** 已下载登记表(ServiceLocator 单例注入):入队记 pending(带断点路径),完成记 key→path。 */
     private val registry: DownloadRegistry,
     /** 传输缝(评审指定):生产 HttpURLConnection,单测注入假体回放响应,不触真网。 */
@@ -131,6 +133,9 @@ class TrackDownloader(
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Throwable) {
+                    // 评审修复(建议 4):convergeXxx 中途抛异常时,该键的活动连接条目残留在
+                    // connections 里(进程级单例,map 只增不减 → 缓慢泄漏);此处兜底移除
+                    runCatching { connections.remove(spec.key) }
                     states[spec.key]?.phase = Phase.FAILED
                 }
             }
@@ -388,7 +393,8 @@ class TrackDownloader(
     private fun runTransfer(spec: Spec, run: DownloadRun, partial: File): Outcome {
         val resumeFrom = if (partial.exists()) partial.length() else 0L
         val headers = buildMap {
-            authHeaderFor(spec.track.sourceId)?.let { put(AUTH_HEADER, it) }
+            // 评审修复 A2:带目标 URL 参与鉴权判定 —— 只对配置主机的同源请求发 Basic 凭证
+            authHeaderFor(spec.track.sourceId, spec.url)?.let { put(AUTH_HEADER, it) }
         }
         val conn = transport.open(spec.url, headers, resumeFrom)
         connections[spec.key] = conn
@@ -425,11 +431,37 @@ class TrackDownloader(
                 out.flush()
                 // 短读 = 传输不完整:FAILED(断点保留可重试);恰好读满才算成功(评审 A1)
                 if (contentLength >= 0 && base + written < run.bytesTotal) return Outcome.FAILED
+                // 评审修复 A8:错误页黑名单 —— 服务器对失效直链返回 200 + HTML/JSON/XML
+                // 时,字节已污染断点(续传会拼出损坏文件),判 FAILED 并清除断点。
+                // 只拒「确定是错误页」的特征,不做音频魔数白名单(零误杀冷门格式)
+                if (!looksLikeAudio(partial)) {
+                    runCatching { partial.delete() }
+                    return Outcome.FAILED
+                }
             }
             return Outcome.COMPLETED
         } finally {
             runCatching { conn.close() } // 幂等;正常路径也收尾,防句柄泄漏
         }
+    }
+
+    /**
+     * 错误页黑名单(评审修复 A8):文件头/体积呈 HTML/JSON/XML 错误页特征或过小(<512B,
+     * 正常音频不存在)判非音频。黑名单式 —— 特征不匹配一律放行,保证零误杀。
+     */
+    private fun looksLikeAudio(file: File): Boolean {
+        if (file.length() < MIN_AUDIO_BYTES) return false
+        val head = file.inputStream().use { input ->
+            val buf = ByteArray(HEAD_PROBE_BYTES)
+            val n = input.read(buf)
+            if (n <= 0) return false
+            String(buf, 0, n, Charsets.US_ASCII).trimStart().lowercase(Locale.ROOT)
+        }
+        return !(
+            head.startsWith("<!doctype") || head.startsWith("<html") ||
+                head.startsWith("<?xml") || head.startsWith("<rss") ||
+                head.startsWith("{") || head.startsWith("[{")
+            )
     }
 
     /** 完成收敛:落盘公共目录 → MediaScanner → 登记 key→path → 清 pending → COMPLETED(恰报一次)。 */
@@ -577,6 +609,10 @@ class TrackDownloader(
         /** 读写缓冲:64KB 兼顾吞吐与暂停响应粒度(每 64KB 至少检查一次意图)。 */
         const val BUFFER_BYTES = 64 * 1024
 
+        /** 错误页黑名单(评审 A8):正常音频最小体积阈值与文件头探测字节数。 */
+        const val MIN_AUDIO_BYTES = 512
+        const val HEAD_PROBE_BYTES = 64
+
         /** HTTP 206 Partial Content:服务器接受 Range,从断点追加。 */
         const val HTTP_PARTIAL = 206
 
@@ -603,5 +639,7 @@ object DownloadFileName {
 
     private fun sanitize(name: String): String = name.replace(ILLEGAL_CHARS, "_")
 
-    private val ILLEGAL_CHARS = Regex("""[/\\:*?"<>|]""")
+    // 评审修复 A7:追加控制字符(\x00-\x1F、\x7F)——URL 解码产物(如 %00)会让 ext4
+    // 文件名非法,落盘恒失败且无可读错误
+    private val ILLEGAL_CHARS = Regex("""[/\\:*?"<>|\p{Cntrl}]""")
 }

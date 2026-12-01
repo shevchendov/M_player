@@ -152,28 +152,31 @@ class OnlineViewModel(
         browseJob?.cancel()
         browseStack.clear()
         nextSearchPage = 0
-        _state.value = _state.value.copy(
-            selectedSourceId = id,
-            searching = false,
-            results = emptyList(),
-            canLoadMore = false,
-            entries = emptyList(),
-            errorMessage = null,
-        )
+        // 评审修复(建议 6):状态写入统一 _state.update(CAS),防与 IO 线程写入丢更新
+        _state.update {
+            it.copy(
+                selectedSourceId = id,
+                searching = false,
+                results = emptyList(),
+                canLoadMore = false,
+                entries = emptyList(),
+                errorMessage = null,
+            )
+        }
         when {
             source is BrowsableSource && source !is SearchableSource -> {
-                _state.value = _state.value.copy(browsePath = "")
+                _state.update { st -> st.copy(browsePath = "") }
                 if (source.isConfigured) browse("")
             }
 
-            else -> _state.value = _state.value.copy(browsePath = null) // 搜索模式(清结果)
+            else -> _state.update { st -> st.copy(browsePath = null) } // 搜索模式(清结果)
         }
     }
 
     // ---------- 搜索 ----------
 
     fun setQuery(q: String) {
-        _state.value = _state.value.copy(query = q)
+        _state.update { st -> st.copy(query = q) }
     }
 
     /** 发起搜索(page 0):浏览模式/搜索中/空关键词 no-op;未配置源给中文提示不触网。 */
@@ -182,17 +185,14 @@ class OnlineViewModel(
         if (s.searching || s.browsePath != null) return
         val source = manager.byId(s.selectedSourceId) as? SearchableSource ?: return
         if (!source.isConfigured) {
-            _state.value = s.copy(errorMessage = MSG_NOT_CONFIGURED)
+            _state.update { st -> st.copy(errorMessage = MSG_NOT_CONFIGURED) }
             return
         }
         val query = s.query.trim()
         if (query.isEmpty()) return
-        _state.value = s.copy(
-            searching = true,
-            errorMessage = null,
-            results = emptyList(),
-            canLoadMore = false,
-        )
+        _state.update {
+            st -> st.copy(searching = true, errorMessage = null, results = emptyList(), canLoadMore = false)
+        }
         fetchPage(query, page = 0, append = false)
     }
 
@@ -209,7 +209,7 @@ class OnlineViewModel(
     private fun fetchPage(query: String, page: Int, append: Boolean) {
         val source = manager.byId(_state.value.selectedSourceId) as? SearchableSource
         if (source == null) {
-            _state.value = _state.value.copy(searching = false)
+            _state.update { st -> st.copy(searching = false) }
             return
         }
         fetchJob = viewModelScope.launch {
@@ -219,22 +219,26 @@ class OnlineViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: SourceException) {
-                _state.value = _state.value.copy(
-                    searching = false,
-                    errorMessage = e.message ?: MSG_SEARCH_FAILED,
-                )
+                _state.update { st ->
+                    st.copy(searching = false, errorMessage = e.message ?: MSG_SEARCH_FAILED)
+                }
                 return@launch
             } catch (e: Exception) {
-                _state.value = _state.value.copy(searching = false, errorMessage = MSG_SEARCH_FAILED)
+                _state.update { st ->
+                    st.copy(searching = false, errorMessage = MSG_SEARCH_FAILED)
+                }
                 return@launch
             }
             nextSearchPage = page + 1
-            _state.value = _state.value.copy(
-                searching = false,
-                errorMessage = null,
-                results = if (append) _state.value.results + tracks else tracks,
-                canLoadMore = tracks.isNotEmpty(),
-            )
+            // 评审修复(建议 6):results 追加在 CAS 内取 st.results,防与 IO 侧 update 并发丢条目
+            _state.update { st ->
+                st.copy(
+                    searching = false,
+                    errorMessage = null,
+                    results = if (append) st.results + tracks else tracks,
+                    canLoadMore = tracks.isNotEmpty(),
+                )
+            }
         }
     }
 
@@ -469,7 +473,7 @@ class OnlineViewModel(
         val current = _state.value.browsePath ?: return // 搜索模式无浏览语义
         if (entry.isDirectory) {
             browseStack.addLast(current)
-            _state.value = _state.value.copy(browsePath = entry.path, errorMessage = null)
+            _state.update { st -> st.copy(browsePath = entry.path, errorMessage = null) }
             browse(entry.path)
         } else {
             val track = entryToTrack(entry) ?: return
@@ -483,10 +487,10 @@ class OnlineViewModel(
         if (_state.value.browsePath == null) return
         val parent = browseStack.removeLastOrNull()
         if (parent == null) {
-            _state.value = _state.value.copy(entries = emptyList(), errorMessage = null)
+            _state.update { st -> st.copy(entries = emptyList(), errorMessage = null) }
             return
         }
-        _state.value = _state.value.copy(browsePath = parent, errorMessage = null)
+        _state.update { st -> st.copy(browsePath = parent, errorMessage = null) }
         browse(parent)
     }
 
@@ -499,16 +503,17 @@ class OnlineViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: SourceException) {
-                _state.value = _state.value.copy(
-                    entries = emptyList(),
-                    errorMessage = e.message ?: MSG_BROWSE_FAILED,
-                )
+                _state.update { st ->
+                    st.copy(entries = emptyList(), errorMessage = e.message ?: MSG_BROWSE_FAILED)
+                }
                 return@launch
             } catch (e: Exception) {
-                _state.value = _state.value.copy(entries = emptyList(), errorMessage = MSG_BROWSE_FAILED)
+                _state.update { st ->
+                    st.copy(entries = emptyList(), errorMessage = MSG_BROWSE_FAILED)
+                }
                 return@launch
             }
-            _state.value = _state.value.copy(entries = entries, errorMessage = null)
+            _state.update { st -> st.copy(entries = entries, errorMessage = null) }
         }
     }
 

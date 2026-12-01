@@ -46,9 +46,9 @@ private fun GlyphCanvas(
 /** 播放键:右指实心三角 ▶。 */
 @Composable
 fun PlayIcon(
+    modifier: Modifier = Modifier,
     color: Color = MplayerTheme.colors.ink,
     size: Dp = Dp.Unspecified,
-    modifier: Modifier = Modifier,
 ) {
     GlyphCanvas(color, size, modifier) { w, h ->
         val triangle = Path().apply {
@@ -64,9 +64,9 @@ fun PlayIcon(
 /** 暂停键:两根实心竖条 ⏸。 */
 @Composable
 fun PauseIcon(
+    modifier: Modifier = Modifier,
     color: Color = MplayerTheme.colors.ink,
     size: Dp = Dp.Unspecified,
-    modifier: Modifier = Modifier,
 ) {
     GlyphCanvas(color, size, modifier) { w, h ->
         drawRect(
@@ -85,9 +85,9 @@ fun PauseIcon(
 /** 上一曲键:左竖条 + 两个左指三角(下一曲的镜像,原 ⏮ 字形 emoji 劫持风险)。 */
 @Composable
 fun PrevIcon(
+    modifier: Modifier = Modifier,
     color: Color = MplayerTheme.colors.ink,
     size: Dp = Dp.Unspecified,
-    modifier: Modifier = Modifier,
 ) {
     GlyphCanvas(color, size, modifier) { w, h ->
         drawRect(
@@ -115,9 +115,9 @@ fun PrevIcon(
 /** 下一曲键:两个右指三角 + 右竖条(原 ⏭ 字形 emoji 劫持风险)。 */
 @Composable
 fun NextIcon(
+    modifier: Modifier = Modifier,
     color: Color = MplayerTheme.colors.ink,
     size: Dp = Dp.Unspecified,
-    modifier: Modifier = Modifier,
 ) {
     GlyphCanvas(color, size, modifier) { w, h ->
         val near = Path().apply {
@@ -145,9 +145,9 @@ fun NextIcon(
 /** 下载键:向下箭头(竖杆 + V 头),线条描边风格,原 ⬇(U+2B07)emoji 劫持风险。 */
 @Composable
 fun DownloadIcon(
+    modifier: Modifier = Modifier,
     color: Color = MplayerTheme.colors.ink,
     size: Dp = Dp.Unspecified,
-    modifier: Modifier = Modifier,
 ) {
     GlyphCanvas(color, size, modifier) { w, h ->
         val stroke = Stroke(
@@ -181,9 +181,9 @@ fun DownloadIcon(
  */
 @Composable
 fun CheckIcon(
+    modifier: Modifier = Modifier,
     color: Color = MplayerTheme.colors.ink,
     size: Dp = Dp.Unspecified,
-    modifier: Modifier = Modifier,
 ) {
     GlyphCanvas(color, size, modifier) { w, h ->
         val stroke = Stroke(

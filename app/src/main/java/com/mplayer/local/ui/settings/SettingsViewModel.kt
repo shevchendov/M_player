@@ -28,6 +28,8 @@ data class SettingsUiState(
     val testing: Boolean = false,
     /** 「连接成功」/「连接失败:<原因>」;null = 尚未测试。 */
     val testResult: String? = null,
+    /** 评审修复 A4:保存 http:// 源时的一次性明文风险提示;null = 不显示。 */
+    val cleartextHint: String? = null,
 )
 
 /**
@@ -74,7 +76,9 @@ class SettingsViewModel(
 
     // ---------- save / test ----------
 
-    /** 六项一次性写回 store(重复调用幂等),成功后回调 [onConfigChanged]。 */
+    /** 六项一次性写回 store(重复调用幂等),成功后回调 [onConfigChanged]。
+     *  评审修复 A4:保存含 http:// 音源时给一次性「明文传输」提示(内网自建源是产品
+     *  前提,不拦截配置,只告知风险;仅提示一次,SharedPreferences 记 flag)。 */
     fun save() {
         val s = _state.value
         store.jamendoClientId = s.jamendoClientId
@@ -83,6 +87,15 @@ class SettingsViewModel(
         store.webDavPassword = s.webDavPassword
         store.customApiUrl = s.customApiUrl
         store.customApiProfile = s.customApiProfile.name
+        val hasCleartext = s.webDavUrl.startsWith("http://") ||
+            s.customApiUrl.startsWith("http://")
+        val hint = if (hasCleartext && !store.cleartextHintShown) {
+            store.cleartextHintShown = true
+            "提示:http:// 为明文传输,账号密码可能被嗅探;内网自建源可接受,公网建议改用 https"
+        } else {
+            null
+        }
+        _state.value = s.copy(cleartextHint = hint)
         onConfigChanged()
     }
 
@@ -118,8 +131,9 @@ class SettingsViewModel(
             } catch (e: IOException) {
                 "连接失败:网络错误"
             } catch (e: Exception) {
-                // transport 未预期异常不逃逸,UI 永远拿到一行中文结果
-                "连接失败:${e.message ?: "未知错误"}"
+                // transport 未预期异常不逃逸,UI 永远拿到一行中文结果;
+                // 评审修复 A11:不透传 e.message(可能含主机名/内嵌凭证 URL),固定中文文案
+                "连接失败:未知错误"
             }
             _state.value = _state.value.copy(testing = false, testResult = outcome)
         }

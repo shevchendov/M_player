@@ -2,6 +2,7 @@ package com.mplayer.local.data.download
 
 import android.content.Context
 import android.content.SharedPreferences
+import androidx.core.content.edit
 import java.io.File
 import kotlinx.serialization.builtins.MapSerializer
 import kotlinx.serialization.builtins.serializer
@@ -154,11 +155,11 @@ class DownloadRegistry(context: Context) {
                 )
             }
         }
-        prefs.edit().putString(KEY_PENDING, obj.toString()).apply()
+        prefs.edit { putString(KEY_PENDING, obj.toString()) }
     }
 
     private fun persist(prefKey: String, map: Map<String, String>) {
-        prefs.edit().putString(prefKey, json.encodeToString(entriesSerializer, map)).apply()
+        prefs.edit { putString(prefKey, json.encodeToString(entriesSerializer, map)) }
     }
 
     private companion object {

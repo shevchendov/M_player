@@ -34,7 +34,9 @@ object EmbeddedLyricsReader {
                 is TextInformationFrame -> if (frame.id.equals(ID_TXXX, ignoreCase = true) &&
                     frame.description.equals(DESC_LYRICS, ignoreCase = true)
                 ) {
-                    val text = frame.value
+                    // 评审修复(提示级):TextInformationFrame.value 已弃用(media3 多值化
+                    // 后以 values 数组替代),values 首元素即原 value 语义
+                    val text = frame.values.firstOrNull()
                     if (!text.isNullOrBlank()) return text
                 }
 

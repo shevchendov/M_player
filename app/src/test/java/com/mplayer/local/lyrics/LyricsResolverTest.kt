@@ -95,7 +95,8 @@ class LyricsResolverTest {
 
     @Test
     fun txxx_lyrics_frame_extracted() {
-        val frame = TextInformationFrame("TXXX", "LYRICS", "[00:01.00]内嵌歌词")
+        // 评审修复(提示级):value 单值构造已弃用,改 values 列表构造(语义等价)
+        val frame = TextInformationFrame("TXXX", "LYRICS", listOf("[00:01.00]内嵌歌词"))
         assertEquals("[00:01.00]内嵌歌词", EmbeddedLyricsReader.extract(Metadata(frame)))
     }
 

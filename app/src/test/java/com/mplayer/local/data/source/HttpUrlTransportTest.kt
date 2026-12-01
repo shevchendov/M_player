@@ -2,7 +2,6 @@ package com.mplayer.local.data.source
 
 import com.sun.net.httpserver.HttpServer
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.net.InetAddress
@@ -33,8 +32,7 @@ class HttpUrlTransportTest {
             assertEquals(200, response.code)
             assertEquals("pong", response.body.decodeToString())
             assertTrue(response.headers.isNotEmpty())
-            // JDK/Android 的 headerFields 以 null key 存状态行,必须已被过滤
-            assertFalse(response.headers.keys.any { it == null })
+            // Response.headers 由 readResponse 构造时已滤掉 null key(状态行),类型上不可能为 null
         } finally {
             server.stop(0)
         }

@@ -14,11 +14,13 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
+import com.mplayer.local.MainActivity
 import com.mplayer.local.ServiceLocator
 import com.mplayer.local.data.queue.QueueSnapshotCodec
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -49,6 +51,8 @@ class PlaybackService : MediaSessionService() {
                 /* handleAudioFocus = */ true,
             )
             .setHandleAudioBecomingNoisy(true)
+            // 评审修复(建议 8):锁屏休眠时保持 CPU/网络唤醒,在线流后台播放不断流
+            .setWakeMode(C.WAKE_MODE_NETWORK)
             // 懒解析管线(M3 Task 5):在线曲 uri=mplayer-src 伪协议,
             // 播放期 ResolvingDataSource 在 loader 线程换真直链;本地曲原样透传。
             // Factory 链式写法保证每次 createDataSource 产出全新实例(DataSource 一次性使用);
@@ -67,7 +71,35 @@ class PlaybackService : MediaSessionService() {
                 ),
             )
             .build()
-        mediaSession = MediaSession.Builder(this, player).build()
+        mediaSession = MediaSession.Builder(this, player)
+            // 评审修复(建议 10):通知/锁屏卡片点回 App 的目标 Activity;缺省时部分设备
+            // 点媒体通知无反应(setSessionActivity 官方必配项)
+            .setSessionActivity(
+                android.app.PendingIntent.getActivity(
+                    this,
+                    0,
+                    Intent(this, MainActivity::class.java),
+                    android.app.PendingIntent.FLAG_IMMUTABLE,
+                ),
+            )
+            .setCallback(
+                object : MediaSession.Callback {
+                    // 评审修复 A6(埋雷排除):当前 exported="false" 仅本应用可连,此校验恒真;
+                    // 若未来按官方模板放开 exported,非本包 controller 在此被拒 ——
+                    // 防止外部 app 经 MediaController 注入任意 MediaItem(含 file:// 本地读取)
+                    override fun onConnect(
+                        session: MediaSession,
+                        controller: MediaSession.ControllerInfo,
+                    ): MediaSession.ConnectionResult =
+                        if (controller.packageName == packageName) {
+                            // media3 1.11:无参 builder 按 session+controller 默认命令集放行
+                            MediaSession.ConnectionResult.AcceptedResultBuilder().build()
+                        } else {
+                            MediaSession.ConnectionResult.reject()
+                        }
+                },
+            )
+            .build()
         queuePersistence = QueuePersistence(
             player,
             ServiceLocator.database(this).queueSnapshotDao(),
@@ -125,11 +157,15 @@ class PlaybackService : MediaSessionService() {
         }
     }
 
-    /** 同步读(此刻 player 未释放)+ 异步落库(评审 I5)。 */
+    /** 同步读(此刻 player 未释放)+ 异步落库(评审 I5)。
+     *  评审修复(建议 2):落库改挂**独立 IO scope** —— onDestroy 后 serviceScope 立即取消,
+     *  挂在它上面的落库协程可能未及执行就被取消,快照丢失 = 进程死亡丢进度。 */
     private fun persistSnapshotBestEffort() {
         val persistence = queuePersistence ?: return
         val snapshot = persistence.captureSnapshot() ?: return
-        serviceScope.launch { runCatching { persistence.saveSnapshot(snapshot) } }
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            runCatching { persistence.saveSnapshot(snapshot) }
+        }
     }
 
     override fun onDestroy() {
@@ -141,6 +177,9 @@ class PlaybackService : MediaSessionService() {
             release()
         }
         mediaSession = null
+        // 评审修复(建议 2):服务销毁后取消 serviceScope —— restoreQueue 等在途协程不再
+        // 操作已 release 的 player(media3 对 released player 写操作未写入 API 契约)
+        serviceScope.cancel()
         super.onDestroy()
     }
 }

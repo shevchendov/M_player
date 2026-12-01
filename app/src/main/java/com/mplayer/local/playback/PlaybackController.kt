@@ -18,6 +18,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlin.coroutines.resume
 
 /** 播放状态(UI 只读)。 */
@@ -175,23 +177,32 @@ class PlaybackController(
         )
     }
 
+    private val connectMutex = Mutex()
+
     suspend fun connect() {
         if (controller != null) return
-        return suspendCancellableCoroutine { cont ->
-            val token = SessionToken(appContext, ComponentName(appContext, PlaybackService::class.java))
-            val future = MediaController.Builder(appContext, token).buildAsync()
-            // 等待期间协程被取消(快速进出 Activity)时释放未完成的 future,防泄漏(评审 minor 4)
-            cont.invokeOnCancellation { MediaController.releaseFuture(future) }
-            future.addListener({
-                runCatching { future.get() }
-                    .onSuccess { c ->
-                        controller = c
-                        c.addListener(listener)
-                        syncState(c)
-                        if (cont.isActive) cont.resume(Unit)
-                    }
-                    .onFailure { if (cont.isActive) cont.resume(Unit) }
-            }, Runnable::run)
+        // 评审修复(建议 5):首连挂起期间(suspendCancellableCoroutine 等待 future)controller
+        // 仍为 null,Activity 旋转重建的第二个组合重入 connect() 会并发建第二个 MediaController
+        // future —— 旧 future 完成后的 controller 被覆盖引用,永不 release 且双 listener。
+        // Mutex 守卫:后来者等待同一连接,拿到锁时先复查已连即退出。
+        connectMutex.withLock {
+            if (controller != null) return
+            return suspendCancellableCoroutine { cont ->
+                val token = SessionToken(appContext, ComponentName(appContext, PlaybackService::class.java))
+                val future = MediaController.Builder(appContext, token).buildAsync()
+                // 等待期间协程被取消(快速进出 Activity)时释放未完成的 future,防泄漏(评审 minor 4)
+                cont.invokeOnCancellation { MediaController.releaseFuture(future) }
+                future.addListener({
+                    runCatching { future.get() }
+                        .onSuccess { c ->
+                            controller = c
+                            c.addListener(listener)
+                            syncState(c)
+                            if (cont.isActive) cont.resume(Unit)
+                        }
+                        .onFailure { if (cont.isActive) cont.resume(Unit) }
+                }, Runnable::run)
+            }
         }
     }
 
@@ -292,6 +303,9 @@ class PlaybackController(
         val c = controller ?: return
         c.stop()
         c.clearMediaItems()
+        // 评审修复(建议 7):同步清内嵌歌词 —— 下一首播放前 NowPlaying 仍显示上一首
+        // 的内嵌歌词(onMetadata 只在切曲时触发,清空队列不产生 transition 事件)
+        _embeddedLyrics.value = null
     }
 
     /** 跳转到队列指定曲目(切曲,从头播);越界 no-op。 */

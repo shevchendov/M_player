@@ -55,8 +55,10 @@ class SongDeleterTest {
         ): Cursor? = null
 
         override fun delete(uri: Uri, selection: String?, args: Array<out String>?): Int {
-            val script = scripts.removeFirstOrNull() ?: error("无更多删除脚本")
-            return script ?: throw SecurityException("拒绝删除(模拟分区存储拒绝)")
+            // 评审修复(提示级):先判空队列再出队 —— 原 `removeFirstOrNull() ?: error` 会把
+            // 「null 元素(= 模拟拒绝)」误当「脚本耗尽」吞掉,注释语义与实现不符
+            if (scripts.isEmpty()) error("无更多删除脚本")
+            return scripts.removeFirstOrNull() ?: throw SecurityException("拒绝删除(模拟分区存储拒绝)")
         }
     }
 

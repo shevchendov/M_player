@@ -7,6 +7,7 @@ import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Relation
 import androidx.room.Transaction
+import androidx.room.Update
 import kotlinx.coroutines.flow.Flow
 
 /** 三视图分组维度(spec F1)。 */
@@ -31,8 +32,30 @@ interface DaoQueries {
 
 @Dao
 interface TrackDao : DaoQueries {
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun upsertAll(tracks: List<TrackEntity>)
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertTrack(track: TrackEntity): Long
+
+    @Update
+    suspend fun updateTrack(track: TrackEntity): Int
+
+    /**
+     * 手写 upsert(评审修复 S1):原 @Insert(REPLACE) 在冲突时是「删旧行 + 插新行」,
+     * 外键启用时隐式 DELETE 会级联清空 playlist_entries —— 曲库刷新只要字段变化
+     * (重打标签/移动文件/RELATIVE_PATH 语义切换)即触发,歌单内容静默丢失。
+     * 改为按主键 UPDATE + 缺行 INSERT:
+     * - id 已知(对账器保留原 id)→ 直接 UPDATE;不命中(悬空 id 异常数据)降级 INSERT;
+     * - id 未知(0)→ 按 sourceUri 找旧行,命中则 UPDATE 并**保留原 id**(歌单引用不断链);
+     * 内容语义对齐 REPLACE(更新不重复),仅消除隐式删除与 id 重分配;IGNORE 防
+     * 并发插入同 uri 时唯一索引冲突抛异常(REPLACE 时代为静默覆盖)。
+     */
+    @Transaction
+    suspend fun upsertAll(tracks: List<TrackEntity>) {
+        for (track in tracks) {
+            val targetId = if (track.id != 0L) track.id else findByUri(track.sourceUri)?.id ?: 0L
+            if (targetId != 0L && updateTrack(track.copy(id = targetId)) > 0) continue
+            insertTrack(track)
+        }
+    }
 
     @Query("SELECT * FROM tracks ORDER BY folderPath, title")
     override fun all(): Flow<List<TrackEntity>>
@@ -113,4 +136,8 @@ interface QueueSnapshotDao {
 
     @Query("SELECT * FROM queue_snapshot WHERE id = 1")
     suspend fun load(): QueueSnapshotEntity?
+
+    /** 评审修复(建议 3):用户主动清空队列后删除残留快照,防重启时旧队列「复活」。 */
+    @Query("DELETE FROM queue_snapshot")
+    suspend fun deleteAll()
 }

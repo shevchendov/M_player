@@ -27,12 +27,32 @@ class QueuePersistence(
     private var debounceJob: Job? = null
     private var tickJob: Job? = null
 
+    /**
+     * 清空守卫(评审修复 建议 3 自审补强):clearSnapshot 的 deleteAll 与在途 saveSnapshot
+     * 同在 IO 线程池并发,顺序不定 —— 清空瞬间恰有在途写时,旧快照可能**晚于删除落库**,
+     * 重启时旧队列「复活」。置位后所有落库协程拒绝写入;timeline 重建(非空)时复位。
+     */
+    @Volatile
+    private var cleared = false
+
     private val listener = object : Player.Listener {
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
             snapshotNow()
         }
 
         override fun onEvents(player: Player, events: Player.Events) {
+            // 评审修复(建议 3):timeline 变空 = 用户主动清空(clear=stop+clearMediaItems)
+            // 或逐条删光 —— 必须删除残留快照,否则重启时旧队列「复活」;空 timeline 无
+            // 「瞬时抖动」形态,不会误删有效快照。原 captureSnapshot 的空队列 null 防护
+            // 只防「写坏」,防不了「删不掉」。
+            if (events.contains(Player.EVENT_TIMELINE_CHANGED)) {
+                if (player.mediaItemCount == 0) {
+                    clearSnapshot()
+                    return
+                }
+                // 队列重建(入队/恢复/替换):解除清空守卫,写路径恢复正常
+                cleared = false
+            }
             if (events.contains(Player.EVENT_IS_PLAYING_CHANGED)) {
                 if (player.isPlaying) startTicker() else stopTicker()
             }
@@ -99,7 +119,11 @@ class QueuePersistence(
     /** 常规路径:主线程读 + 异步落库(listener 回调保证主线程)。 */
     fun snapshotNow() {
         val snapshot = captureSnapshot() ?: return
-        scope.launch { saveSnapshot(snapshot) }
+        scope.launch {
+            // 落库协程内复查守卫:launch 已在途、clearSnapshot 晚于本 launch 提交时,
+            // 入口检查拦不住 —— 必须在真正落库的瞬间再判一次(评审 建议 3 自审补强)
+            if (!cleared) saveSnapshot(snapshot)
+        }
     }
 
     private fun startTicker() {
@@ -123,6 +147,14 @@ class QueuePersistence(
             delay(2_000)
             snapshotNow()
         }
+    }
+
+    /** 清空队列后的快照删除(评审修复 建议 3):一并取消在途防抖写,防「先删后写」回填。 */
+    fun clearSnapshot() {
+        cleared = true // 先置守卫再删:并发在途写以标志为准,两个执行序都安全
+        debounceJob?.cancel()
+        debounceJob = null
+        scope.launch { runCatching { dao.deleteAll() } }
     }
 
     fun release() {
