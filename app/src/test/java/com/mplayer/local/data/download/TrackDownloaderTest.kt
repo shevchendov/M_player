@@ -128,12 +128,14 @@ class TrackDownloaderTest {
         )
         assertEquals("晴天", shadow.getTitle().toString())
         assertEquals("周杰伦", shadow.getDescription().toString())
-        // 中文/空格解码进目标文件名,落在应用专属外部目录 M_PLAYER 子目录
-        val expected = File(
-            File(context.getExternalFilesDir(Environment.DIRECTORY_MUSIC)!!, "M_PLAYER"),
-            "晴天 版.mp3",
+        // 中文/空格解码进目标文件名,落在公共音乐目录 M_PLAYER 子目录(M3-2:系统下载进程
+        // 直写公共目录,MediaScanner 不排除;与框架 setDestinationInExternalPublicDir 的
+        // withAppendedPath 语义一致,故用同构断言)
+        val publicMusic = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC)
+        assertEquals(
+            Uri.withAppendedPath(Uri.fromFile(publicMusic), "M_PLAYER/晴天 版.mp3"),
+            shadow.getDestination(),
         )
-        assertEquals(Uri.fromFile(expected), shadow.getDestination())
         // 仅 webdav 携带 Basic 头(fake authHeaderFor)
         val headers = shadow.getRequestHeaders()
         assertEquals(1, headers.size)
@@ -173,7 +175,11 @@ class TrackDownloaderTest {
         context.sendBroadcast(completeIntent(0L))
         shadowOf(Looper.getMainLooper()).idle() // 广播经主 looper 队列分发
 
-        assertTrue(ShadowMediaScannerConnection.getSavedPaths().any { it.endsWith("晴天 版.mp3") })
+        assertTrue(
+            ShadowMediaScannerConnection.getSavedPaths().any {
+                it.endsWith("晴天 版.mp3") && it.contains("M_PLAYER")
+            },
+        )
     }
 
     @Test

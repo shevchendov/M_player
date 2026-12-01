@@ -6,6 +6,12 @@
     <uses-permission
         android:name="android.permission.READ_EXTERNAL_STORAGE"
         android:maxSdkVersion="32" />
+    <!-- 在线下载落公共 Music 目录(M3-2):API 26~29 上 DownloadProvider 对公共目录落点
+         强制校验调用方 WRITE_EXTERNAL_STORAGE;与 READ 同组,一次弹窗覆盖。API 30+ 走
+         分区存储,该权限无意义故 maxSdkVersion 截断 -->
+    <uses-permission
+        android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        android:maxSdkVersion="29" />
     <!-- 媒体通知 / 下载进度(设计 F1) -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- 后台播放前台服务(Task 7) -->

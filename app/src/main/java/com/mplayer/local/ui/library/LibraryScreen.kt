@@ -64,6 +64,14 @@ private fun audioPermissions(): Array<String> =
 private fun notificationPermission(): String? =
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) Manifest.permission.POST_NOTIFICATIONS else null
 
+/**
+ * M3-2:API 26~29 上系统 DownloadManager 把下载落到公共 Music 目录时,DownloadProvider
+ * 强制校验**调用方** WRITE_EXTERNAL_STORAGE。与 READ 同组:首次授权一次弹窗覆盖,已授权组
+ * 则静默补授;结果不门控曲库(下载失败自收敛为 FAILED)。
+ */
+private fun downloadWritePermission(): String? =
+    if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.Q) Manifest.permission.WRITE_EXTERNAL_STORAGE else null
+
 private fun hasAudioPermissions(context: android.content.Context): Boolean =
     audioPermissions().all {
         ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
@@ -137,6 +145,11 @@ fun LibraryScreen(
         ActivityResultContracts.RequestPermission(),
     ) { }
 
+    // M3-2:下载落公共 Music 目录所需 WRITE(API≤29),独立申请、结果不门控曲库
+    val writeLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { }
+
     LaunchedEffect(Unit) {
         // 音频权限门控曲库;通知权限仅提示一次,结果忽略
         if (hasAudioPermissions(context)) {
@@ -147,6 +160,7 @@ fun LibraryScreen(
         if (!hasNotificationPermission(context)) {
             notificationPermission()?.let { notifyLauncher.launch(it) }
         }
+        downloadWritePermission()?.let { writeLauncher.launch(it) }
     }
 
     val c = MplayerTheme.colors

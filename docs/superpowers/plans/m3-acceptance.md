@@ -38,7 +38,7 @@
 
 | # | 项 | 状态 | 备注 |
 | --- | --- | --- | --- |
-| 4.1 | 有歌词在线曲(t001)播放页显示「测试歌词」逐行 | ❌ | **BUG M3-1**:在线歌词链在主线程执行阻塞网络请求,`NetworkOnMainThreadException` 被 `OnlineLyrics.resolve` 的 `runCatching` 吞掉 → 恒显「暂无歌词」;服务端日志证实 `/lyric` 请求从未发出(单测全绿因 Robolectric 无主线程网络检查) |
+| 4.1 | 有歌词在线曲(t001)播放页显示「测试歌词」逐行 | ✅ 已修复(本 commit) | 原 **BUG M3-1**:在线歌词链在主线程执行阻塞网络请求,`NetworkOnMainThreadException` 被 `OnlineLyrics.resolve` 的 `runCatching` 吞掉 → 恒显「暂无歌词」;服务端日志证实 `/lyric` 请求从未发出。修复:`resolve` 内对 fetch 包 `withContext(Dispatchers.IO)`。复验(11:52/11:59):播放 t003/t001 → 假服务日志出现 `GET /lyric?id=t003`、`GET /lyric?id=t001`,播放页歌词区逐行显示「灯塔歌词…」/「测试歌词第一行/第二行/第三行」 |
 | 4.2 | 无歌词在线曲(t002)显示「暂无歌词」 | ✅ | 占位文案正确 |
 
 ## 五、播放失败错误条(Task 8)
@@ -62,8 +62,8 @@
 | # | 项 | 状态 | 备注 |
 | --- | --- | --- | --- |
 | 7.1 | 点 ⬇ → toast「下载已开始」 | ✅ | UI 内一行提示,2 秒自动消失 |
-| 7.2 | 下载完成:文件落地 `/storage/emulated/0/Android/data/com.mplayer.local/files/Music/M_PLAYER/t001.wav`(480044 字节,与源一致) | ✅ | 系统下载管理器 status=200 |
-| 7.3 | 重启 app → 曲库(乐库 Tab)出现下载的曲目 | ❌ | **BUG M3-2**:`Android/data/<pkg>/...` 应用专属目录被系统 MediaScanner 排除,`MediaScannerConnection.scanFile` 无法入库 → 下载曲目永远不进曲库。对照实验:同一文件 cp 到 `/storage/emulated/0/Music/` 后同一扫描广播立即入库,重启 app 乐库可见 → 曲库刷新链路本身无缺陷,纯目录选择问题 |
+| 7.2 | 下载完成:文件落地公共目录 `/storage/emulated/0/Music/M_PLAYER/t001.wav`(480044 字节,与源一致) | ✅ 已修复(本 commit) | 原 BUG M3-2 落点为 `Android/data/<pkg>/files/Music/M_PLAYER`;修复后改 `setDestinationInExternalPublicDir(DIRECTORY_MUSIC, "M_PLAYER/<fileName>")`,系统下载进程直写公共目录,11:57 实测落地 480044B |
+| 7.3 | 重启 app → 曲库(乐库 Tab)出现下载的曲目 | ✅ 已修复(本 commit) | 原 **BUG M3-2**:`Android/data/<pkg>/...` 应用专属目录被系统 MediaScanner 排除,`MediaScannerConnection.scanFile` 无法入库。修复:落公共 `Music/M_PLAYER` + 完成回调经 `COLUMN_LOCAL_URI`(file://)取可扫描路径后 `scanFile` 不变。复验(11:57~11:58):下载 → MediaStore 查到 `_data=/storage/emulated/0/Music/M_PLAYER/t001.wav` → force-stop 重启 → 乐库出现该曲(旧对照实验文件仍在 Music/ 根目录,两行并存) |
 
 ## 八、环境与已知限制(不阻塞)
 
@@ -71,14 +71,17 @@
 2. **Jamendo 需自备 client_id**:公共演示无可用 client_id,Jamendo 源仅验证「未配置空态」。
 3. **公共自建服务稳定性**:GENERIC 协议 e2e 用本地假服务验证;真实公网服务的签名时效/限流未覆盖。
 4. **手测偏差**:无(UI 自动化全部一次通过;唯一环境坑为模拟器网络未通过系统验证,见下)。
-5. **模拟器网络验证(M3-O2)**:模拟器默认网络 `everValidated=false`(captive portal 探测被墙),系统下载管理器 JobScheduler 因 `CONNECTIVITY` 约束不满足而永久 PENDING。经宿主起 204 探测服务 + `settings put global captive_portal_http_url/https_url http://10.0.2.2/generate_204` 后网络 VALIDATED,下载正常完成。属环境问题,非应用缺陷;真机不受影响。
+5. **模拟器网络验证(M3-O2,环境项)**:模拟器默认网络 `everValidated=false`(captive portal 探测被墙),系统下载管理器 JobScheduler 因 `CONNECTIVITY` 约束不满足而永久 PENDING。经宿主起 204 探测服务 + `settings put global captive_portal_http_url/https_url http://10.0.2.2/generate_204` 后(本轮实测还需 `svc data disable/enable` 触发重探测)网络 VALIDATED,下载正常完成。属环境问题,非应用缺陷;真机不受影响。
 6. **直链明文 HTTP**:API 26 模拟器上自定义音源 http:// 明文直链可正常测试连接/播放/下载(targetSdk 36 的 cleartext 默认禁用策略在 API 26 平台实测未拦截);API 28+ 设备/模拟器上 `http://` 自建源是否可用未验证,建议真机回归时关注。
+7. **恢复态直链失效即显错误条(M3-O1)**:断点恢复/自动切曲时直链留到播放期解析,直链失效(过期/404)则用户未操作即见「播放失败 [重试]」;[重试] 重解析直链即恢复播放。设计权衡(解析时机)非缺陷,交互可在后续迭代优化。
+8. **公共目录下载的存储权限(API 26~29)**:实测 DownloadProvider 对 `setDestinationInExternalPublicDir` 落点强制校验**调用方** `WRITE_EXTERNAL_STORAGE`(任务书原假设「无需存储权限」在该平台不成立)。已:manifest 声明(maxSdkVersion=29)+ 乐库首启与 READ 同组一并申请。API 30+ 设备该权限被分区存储截断,公共目录下载行为未验证,真机回归时关注。
 
 ## 执行记录
 
 | 日期 | 环境 | 结果 | 缺陷 |
 | --- | --- | --- | --- |
 | 2026-12-01 | 模拟器 test26(API 26)+ 本地 python 假服务 | 14 项通过,2 项未通过(M3-1/M3-2),1 项观察 | BUG M3-1、M3-2 |
+| 2026-12-01 | 同环境,修复后定向复验 | M3-1/M3-2 复验通过(16 项全过),见「缺陷清单」 | 已闭环 |
 
 ### 实测明细(2026-12-01)
 
@@ -90,7 +93,7 @@
 - **6.x 恢复**:force-stop → 重启 → 雾中灯塔 00:09 暂停态、队列 3 曲在线 ✅
 - **7.x 下载**:⬇ → 「下载已开始」→ status 200 → `t001.wav` 480044B 落地;曲库可见 ❌(M3-2,对照实验定位为 Android/data 目录排除)
 
-### 缺陷清单(待 fix wave)
+### 缺陷清单(已全部修复,2026-12-01 修复波)
 
-- **M3-1(高,功能)**:在线歌词链未切 IO 调度器 → 主线程网络异常被吞,在线曲恒显「暂无歌词」。链路:`NowPlayingScreen`(main)→ `OnlineLyrics.resolve`(runCatching 吞 `NetworkOnMainThreadException`)→ `HttpUrlTransport`(阻塞 IO)。修复方向:fetch 包 `withContext(Dispatchers.IO)`(对齐 OnlineViewModel.search/SettingsViewModel.test 的既有模式),或在 OnlineLyrics 内兜底切 IO。
-- **M3-2(高,功能)**:下载目录 `getExternalFilesDir(Music)/M_PLAYER` 被 MediaScanner 排除(API 26 实测),下载曲无法进曲库,与 Task 6 设计假设相悖。修复方向:下载落点改为公共目录(`Environment.getExternalStoragePublicDirectory(DIRECTORY_MUSIC)/M_PLAYER`,需存储权限策略配套)或经 MediaStore API 插入音频记录。
+- **M3-1(高,功能)已修复**:在线歌词链未切 IO 调度器 → 主线程网络异常被吞,在线曲恒显「暂无歌词」。链路:`NowPlayingScreen`(main)→ `OnlineLyrics.resolve`(runCatching 吞 `NetworkOnMainThreadException`)→ `HttpUrlTransport`(阻塞 IO)。**修法**:`OnlineLyrics.resolve` 内 fetch 包 `withContext(Dispatchers.IO)`(runCatching 兜底语义不变);新增单测 `fetch_executes_off_caller_thread` 断言 fetch 线程非调用方/Test worker 线程。**复验**:11:52 打开播放页 → 服务端日志 `GET /lyric?id=t003`,歌词区显示「灯塔歌词第一行/第二行」;11:59 切至 t001 → `GET /lyric?id=t001`,歌词区逐行「测试歌词第一行/第二行/第三行」。
+- **M3-2(高,功能)已修复**:下载目录 `getExternalFilesDir(Music)/M_PLAYER` 被 MediaScanner 排除(API 26 实测),下载曲无法进曲库。**修法**:`TrackDownloader.enqueueDownload` 改 `Request.setDestinationInExternalPublicDir(DIRECTORY_MUSIC, "M_PLAYER/<fileName>")`;完成回调路径解析保留 `DownloadManager.query` + `COLUMN_LOCAL_URI`(真机上与 `getUriForDownloadedFile(id)` 同列等价;后者 Robolectric 未 shadow 无法单测,取 Shadow 可测路径;file:// 取 path,content:// 防御性原样透传)。**平台事实修正**:API 26 DownloadProvider 强制调用方 `WRITE_EXTERNAL_STORAGE`(见已知限制 8),故补 manifest 声明(maxSdkVersion=29)+ 乐库首启申请(`LibraryScreen.downloadWritePermission`)。**复验**:11:57 下载 → 文件落地 `/storage/emulated/0/Music/M_PLAYER/t001.wav`(480044B)→ MediaStore `_data` 含该路径 → force-stop 重启 → 乐库出现该曲。
