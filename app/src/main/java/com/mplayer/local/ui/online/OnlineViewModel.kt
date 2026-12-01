@@ -414,6 +414,10 @@ class OnlineViewModel(
      * - COMPLETED → 移除条目 + toast「下载完成」+ 该键并入 [OnlineUiState.downloadedKeys]
      *   (登记表已由下载器在完成时同步记录);FAILED → 移除条目 + toast「下载失败」
      *   (断点保留:行尾回 ⬇,再点 ⬇ 即断点续传);
+     * - **快照独有键播种**:快照里有、条目表里没有的键(典型形态 = 进程死亡后 restart,
+     *   restoreInterrupted 把中断下载恢复成 PAUSED 进了快照,但 downloadItems 只会经
+     *   downloadAt/STARTED 或本合并增长,永远装不下它们)→ 播种非终态进条目表,行尾才
+     *   能按约显示 ▶/百分比,而不是永远 ⬇(终态仍走一次性消费语义,不播种);
      * - 快照缺失的键(时序窗口)保留现值防闪烁;快照与现表全空 → 直接返回,不触发状态写入。
      *
      * 线程:下载器快照遍历在 IO(VM 已包 Dispatchers.IO);无变化合并无需手写变更检测:
@@ -444,6 +448,19 @@ class OnlineViewModel(
                         Phase.QUEUED, Phase.DOWNLOADING ->
                             merged[key] = DownloadUi(percentOf(fresh), paused = false)
                     }
+                }
+            }
+            // 快照独有键播种(进程死亡重启的恢复形态):快照里有、条目表没有 → 播种非终态,
+            // 行尾按引擎真相显示 ▶/百分比(终态不播种:终态只属于已在表中的条目的一次性消费)
+            for ((key, fresh) in snap) {
+                if (key in merged) continue
+                when (fresh.phase) {
+                    Phase.PAUSED -> merged[key] = DownloadUi(percentOf(fresh), paused = true)
+
+                    Phase.QUEUED, Phase.DOWNLOADING ->
+                        merged[key] = DownloadUi(percentOf(fresh), paused = false)
+
+                    else -> {} // COMPLETED/FAILED:终态一次性消费只对表内条目生效,不播种
                 }
             }
             // 同一拍多任务终态:失败优先提示;无终态则保留在展示中的 toast 不打断

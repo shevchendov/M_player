@@ -120,7 +120,20 @@ class TrackDownloader(
     init {
         // 队列消费者随进程存活;进程死亡 → scope 取消 → 全部在途下载中断,断点文件保留
         scope.launch {
-            for (spec in queue) process(spec)
+            for (spec in queue) {
+                // 单消费者护栏:process 意外抛出绝不能杀死唯一消费者(SupervisorJob 不保护单子协程,
+                // 消费者一死,队列里所有后续下载永久滞留 QUEUED)—— 兜底把该任务收敛为 FAILED
+                // (断点保留,⬇ 再点重试)并继续消费;键若已被取消收敛除名则无事可做。
+                // 接 Throwable(含 Error)才叫「活过任何东西」;CancellationException 仍须穿透:
+                // 作用域取消时循环要正常结束。
+                try {
+                    process(spec)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    states[spec.key]?.phase = Phase.FAILED
+                }
+            }
         }
     }
 
@@ -332,11 +345,17 @@ class TrackDownloader(
 
     // ---------- 串行 worker(单写者) ----------
 
-    /** 队列消费者处理单个任务:入口先收敛取消意图,再跑传输,最后按终局收敛状态。 */
+    /** 队列消费者处理单个任务:入口先收敛取消/暂停意图,再跑传输,最后按终局收敛状态。 */
     private fun process(spec: Spec) {
         val run = states[spec.key] ?: return // 已被取消收敛除名:无事可做
         if (run.cancelRequested) {
             convergeCancelled(spec.key)
+            return
+        }
+        // 排队任务在启动前被暂停:零连接直接收敛为暂停态 —— 不 open 连接(慢网下可省去
+        // 最多 10s 的 connect 超时白等),断点文件此刻不变,pending 照常入档可恢复
+        if (run.pauseRequested) {
+            convergePaused(spec, partialFile(spec.key))
             return
         }
         run.phase = Phase.DOWNLOADING

@@ -209,6 +209,14 @@ class TrackDownloaderTest {
         }
     }
 
+    /** 可切换 current 的包装 transport(M7 测试:先投 Error 炸弹再换好实现,证明消费者存活)。 */
+    private class SwitchableTransport(initial: DownloadTransport) : DownloadTransport {
+        @Volatile var current: DownloadTransport = initial
+
+        override fun open(url: String, headers: Map<String, String>, rangeFrom: Long): DownloadConnection =
+            current.open(url, headers, rangeFrom)
+    }
+
     private lateinit var fakeMedia: FakeMediaStoreProvider
 
     /** >=29 完成落盘经 openOutputStream 写入的字节(注册到首个插入行 URI 的假输出流)。 */
@@ -453,6 +461,51 @@ class TrackDownloaderTest {
         awaitUntil { downloader.snapshot()["webdav:42"]?.phase == Phase.PAUSED }
 
         assertEquals(0L, downloader.snapshot()["webdav:42"]?.bytesSoFar)
+    }
+
+    @Test
+    fun pause_queued_task_converges_paused_without_opening_a_connection() = runTest {
+        source.downloadUrl = "https://dl.example.com/42.mp3"
+        // 队列形态:任务 A 占住唯一活跃位(阻塞读不动),任务 B 排在其后 → 对 B 暂停
+        val transport = FakeTransport(
+            FakeConnection(200, 1_000, ScriptedStream("A".repeat(100), blockWhenDrained = true)),
+            FakeConnection(200, 1_000, ScriptedStream("B".repeat(100), blockWhenDrained = true)),
+        )
+        val downloader = downloader(transport)
+        downloader.download(track("webdav"), "key:a")
+        downloader.download(track("webdav"), "key:b")
+        awaitUntil { (downloader.snapshot()["key:a"]?.bytesSoFar ?: 0L) > 0 } // A 已活跃
+
+        // A 阻塞期间给 B 打暂停标,再放 A 走(否则 B 的入口检查永远轮不到):B 被 worker
+        // 从队列拾起时入口即收敛 —— 慢网下最多 10s 的 connect 白等必须省掉
+        downloader.pause("key:b")
+        downloader.pause("key:a")
+        awaitUntil { downloader.snapshot()["key:b"]?.phase == Phase.PAUSED }
+        awaitUntil { downloader.snapshot()["key:a"]?.phase == Phase.PAUSED }
+
+        // M1 硬化:恰好只有 A 那一次 open —— B 从未开过连接(无硬化时会开第 2 条)
+        assertEquals(1, transport.calls.size)
+    }
+
+    @Test
+    fun consumer_survives_fatal_transport_error_and_keeps_serving_queue() = runTest {
+        source.downloadUrl = "https://dl.example.com/42.mp3"
+        // 第一发:open 直接抛 Error —— Error 不属于 Exception,process 的分诊接不住,
+        // 没有消费者护栏时唯一消费者会死、后续下载全部永久滞留 QUEUED
+        val switchable = SwitchableTransport(
+            DownloadTransport { _, _, _ -> throw AssertionError("boom") },
+        )
+        val downloader = downloader(switchable)
+        downloader.download(track("webdav"), "webdav:42")
+        awaitTerminal(downloader, "webdav:42", Phase.FAILED) // 护栏兜底收敛为 FAILED(断点保留)
+
+        // 第二发:同一 downloader(消费者必须还活着)换好实现 → 任务继续跑完
+        switchable.current = FakeTransport(FakeConnection(200, 3, ScriptedStream("BCD")))
+        source.downloadUrl = "https://dl.example.com/good.mp3"
+        downloader.download(track("webdav"), "webdav:42") // FAILED 已被快照消费除名 → 可再入队
+        awaitTerminal(downloader, "webdav:42", Phase.COMPLETED) // 消费者死了会在此超时
+
+        assertEquals("BCD", finalPublicFile("good.mp3").readText())
     }
 
     @Test

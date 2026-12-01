@@ -627,6 +627,29 @@ class OnlineViewModelTest {
         assertNull(model.state.value.toast)
     }
 
+    @Test
+    fun refresh_progress_seeds_snapshot_only_keys_like_restored_paused_downloads() {
+        // 形态 = 进程死亡重启:restoreInterrupted 把中断下载恢复成 PAUSED 进了快照,但
+        // downloadItems 只会经 downloadAt/STARTED 或合并增长,从未装下这些键 —— 不播种的话
+        // 行尾永远 ⬇,违背「暂停行显示 ▶ + 冻结百分比」的呈现契约(引擎真相无从上 UI)
+        fakeSnapshot["restored:1"] = DownloadState(Phase.PAUSED, 250L, 1_000L)
+        fakeSnapshot["restored:2"] = DownloadState(Phase.DOWNLOADING, 100L, 1_000L)
+        // 终态独有键:一次性消费只对表内条目生效,不播种、不 toast、不并入已下载
+        fakeSnapshot["restored:3"] = DownloadState(Phase.FAILED, 0L, 0L)
+        val model = newModel()
+        awaitState(model) { restoreCalls == 1 } // init 装载屏障:断点恢复已在 IO 跑过
+
+        runBlocking { model.refreshProgress() }
+
+        // 播种:PAUSED → ▶ + 冻结百分比;DOWNLOADING → 未暂停 + 百分比(对齐 downloadAt 的 0% 起步语义)
+        assertEquals(DownloadUi(25, paused = true), model.state.value.downloadItems["restored:1"])
+        assertEquals(DownloadUi(10, paused = false), model.state.value.downloadItems["restored:2"])
+        // 终态独有键:不播种(表里根本没有这个键的条目)
+        assertNull(model.state.value.downloadItems["restored:3"])
+        assertNull(model.state.value.toast)
+        assertTrue(model.state.value.downloadedKeys.isEmpty())
+    }
+
     // ---------- 暂停 / 续传 ----------
 
     @Test
