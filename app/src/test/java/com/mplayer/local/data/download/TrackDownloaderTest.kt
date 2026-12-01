@@ -1,0 +1,247 @@
+package com.mplayer.local.data.download
+
+import android.app.Application
+import android.app.DownloadManager
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Environment
+import android.os.Looper
+import androidx.test.core.app.ApplicationProvider
+import com.mplayer.local.data.source.MusicSource
+import com.mplayer.local.data.source.SourceException
+import com.mplayer.local.data.source.SourceManager
+import com.mplayer.local.data.source.SourceTrack
+import java.io.File
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.shadows.ShadowMediaScannerConnection
+
+/**
+ * TrackDownloader 全链路测试(Robolectric shadow,不触外网):
+ * - resolve 失败/平台不允许 → 对应 Result 且不 enqueue;
+ * - 正常路径 → enqueue 参数(URL/标题/描述/目标文件名/鉴权头/计量网络);
+ * - 完成广播 → 查本地路径并触发 MediaScanner 扫描(ShadowDownloadManager + ShadowMediaScannerConnection);
+ * - [DownloadFileName.from] 的解码/回退/非法字符/补扩展名规则。
+ */
+@RunWith(RobolectricTestRunner::class)
+class TrackDownloaderTest {
+
+    /** 可脚本化的单源:downloadUrl / downloadError 控制 resolveDownloadUrl 行为。 */
+    private class FakeSource(
+        override val id: String,
+        override val displayName: String,
+    ) : MusicSource {
+        override val canDownload = true
+        override val isConfigured = true
+        var downloadUrl: String? = null
+        var downloadError: SourceException? = null
+
+        override suspend fun resolvePlayUrl(trackId: String): String = error("本测试不涉及播放")
+
+        override suspend fun resolveDownloadUrl(trackId: String): String? {
+            downloadError?.let { throw it }
+            return downloadUrl
+        }
+
+        override suspend fun fetchLyrics(trackId: String): String? = error("本测试不涉及歌词")
+    }
+
+    private val source = FakeSource("webdav", "WebDAV")
+    private val manager = SourceManager(listOf(source))
+    private val context = ApplicationProvider.getApplicationContext<Context>()
+
+    @Before
+    fun grantSelfDeclaredReceiverPermission() {
+        // RECEIVER_NOT_EXPORTED 在 API < 34 由 androidx 用自声明 signature 权限模拟;
+        // 真实平台安装期自动授予,Robolectric 不模拟 → 测试显式授予(等价平台行为)
+        shadowOf(ApplicationProvider.getApplicationContext<Application>()).grantPermissions(
+            "${context.packageName}.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION",
+        )
+    }
+
+    /** 镜像生产闭包语义:仅 webdav 返回固定 Basic 头,其余源 null。 */
+    private val webDavAuth: (String) -> String? = { if (it == "webdav") FAKE_BASIC else null }
+
+    private fun downloader(auth: (String) -> String? = webDavAuth): TrackDownloader =
+        TrackDownloader(context, manager, auth)
+
+    private fun systemDownloadManager(): DownloadManager =
+        context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+
+    private fun requestOf(id: Long): DownloadManager.Request =
+        shadowOf(systemDownloadManager()).getRequest(id)!!
+
+    private fun completeIntent(id: Long): Intent =
+        Intent(DownloadManager.ACTION_DOWNLOAD_COMPLETE)
+            .putExtra(DownloadManager.EXTRA_DOWNLOAD_ID, id)
+
+    private fun track(sourceId: String) = SourceTrack(
+        sourceId = sourceId,
+        trackId = "42",
+        title = "晴天",
+        artist = "周杰伦",
+    )
+
+    // ---------- Result 路由 ----------
+
+    @Test
+    fun resolve_failure_returns_failed_without_enqueue() = runTest {
+        source.downloadError = SourceException("获取下载地址失败")
+
+        val result = downloader().download(track("webdav"))
+
+        assertEquals(TrackDownloader.Result.FAILED, result)
+        assertEquals(0, shadowOf(systemDownloadManager()).getRequestCount())
+    }
+
+    @Test
+    fun resolve_null_returns_not_allowed_without_enqueue() = runTest {
+        source.downloadUrl = null
+
+        val result = downloader().download(track("webdav"))
+
+        assertEquals(TrackDownloader.Result.NOT_ALLOWED, result)
+        assertEquals(0, shadowOf(systemDownloadManager()).getRequestCount())
+    }
+
+    // ---------- enqueue 参数 ----------
+
+    @Test
+    fun webdav_download_enqueues_with_decoded_target_and_auth_header() = runTest {
+        source.downloadUrl = "https://dav.example.com/music/%E6%99%B4%E5%A4%A9%20%E7%89%88.mp3"
+
+        val result = downloader().download(track("webdav"))
+
+        assertEquals(TrackDownloader.Result.STARTED, result)
+        val shadow = shadowOf(requestOf(0L))
+        assertEquals(
+            Uri.parse("https://dav.example.com/music/%E6%99%B4%E5%A4%A9%20%E7%89%88.mp3"),
+            shadow.getUri(),
+        )
+        assertEquals("晴天", shadow.getTitle().toString())
+        assertEquals("周杰伦", shadow.getDescription().toString())
+        // 中文/空格解码进目标文件名,落在应用专属外部目录 M_PLAYER 子目录
+        val expected = File(
+            File(context.getExternalFilesDir(Environment.DIRECTORY_MUSIC)!!, "M_PLAYER"),
+            "晴天 版.mp3",
+        )
+        assertEquals(Uri.fromFile(expected), shadow.getDestination())
+        // 仅 webdav 携带 Basic 头(fake authHeaderFor)
+        val headers = shadow.getRequestHeaders()
+        assertEquals(1, headers.size)
+        assertEquals("Authorization", headers[0].first)
+        assertEquals(FAKE_BASIC, headers[0].second)
+        // 系统下载完成通知 + 允许移动网络
+        assertEquals(
+            DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED,
+            shadow.getNotificationVisibility(),
+        )
+        assertTrue(shadow.getAllowedOverMetered())
+    }
+
+    @Test
+    fun non_webdav_download_has_no_auth_header() = runTest {
+        val jamendo = FakeSource("jamendo", "Jamendo")
+        jamendo.downloadUrl = "https://dl.example.com/42.mp3"
+        val jamendoManager = SourceManager(listOf(jamendo))
+
+        val result = TrackDownloader(context, jamendoManager, webDavAuth)
+            .download(track("jamendo"))
+
+        assertEquals(TrackDownloader.Result.STARTED, result)
+        assertTrue(shadowOf(requestOf(0L)).getRequestHeaders().isEmpty())
+    }
+
+    // ---------- 完成广播 → MediaStore 扫描 ----------
+
+    @Test
+    fun download_complete_broadcast_triggers_media_scan() = runTest {
+        source.downloadUrl = "https://dav.example.com/music/%E6%99%B4%E5%A4%A9%20%E7%89%88.mp3"
+        val downloader = downloader()
+
+        // download 只回 Result;shadow 首次 enqueue 的 downloadId 固定为 0
+        downloader.download(track("webdav"))
+        shadowOf(requestOf(0L)).setStatus(DownloadManager.STATUS_SUCCESSFUL)
+        context.sendBroadcast(completeIntent(0L))
+        shadowOf(Looper.getMainLooper()).idle() // 广播经主 looper 队列分发
+
+        assertTrue(ShadowMediaScannerConnection.getSavedPaths().any { it.endsWith("晴天 版.mp3") })
+    }
+
+    @Test
+    fun broadcast_before_download_success_does_not_scan() = runTest {
+        source.downloadUrl = "https://dl.example.com/42.mp3"
+        downloader().download(track("webdav"))
+        // shadow 默认 status=0(未成功),不应触发扫描
+        context.sendBroadcast(completeIntent(0L))
+        shadowOf(Looper.getMainLooper()).idle()
+
+        assertTrue(ShadowMediaScannerConnection.getSavedPaths().isEmpty())
+    }
+
+    @Test
+    fun broadcast_for_unknown_id_does_not_scan() = runTest {
+        source.downloadUrl = "https://dl.example.com/42.mp3"
+        downloader().download(track("webdav"))
+
+        context.sendBroadcast(completeIntent(999L))
+        shadowOf(Looper.getMainLooper()).idle()
+
+        assertTrue(ShadowMediaScannerConnection.getSavedPaths().isEmpty())
+    }
+
+    @Test
+    fun localPathOf_returns_null_unfinished_and_path_when_successful() = runTest {
+        source.downloadUrl = "https://dav.example.com/music/%E6%99%B4%E5%A4%A9%20%E7%89%88.mp3"
+        val downloader = downloader()
+        downloader.download(track("webdav")) // downloadId = 0
+
+        assertNull(downloader.localPathOf(0L)) // 未成功
+
+        shadowOf(requestOf(0L)).setStatus(DownloadManager.STATUS_SUCCESSFUL)
+        assertEquals("晴天 版.mp3", File(downloader.localPathOf(0L)!!).name)
+    }
+
+    // ---------- DownloadFileName ----------
+
+    @Test
+    fun filename_decodes_chinese_spaces_and_drops_query() {
+        assertEquals(
+            "晴天 版.mp3",
+            DownloadFileName.from("https://dav.example.com/music/%E6%99%B4%E5%A4%A9%20%E7%89%88.mp3", "42"),
+        )
+        assertEquals("a.mp3", DownloadFileName.from("https://x/a.mp3?token=1&name=%2Fetc", "42"))
+    }
+
+    @Test
+    fun filename_falls_back_when_last_segment_missing_or_illegal() {
+        assertEquals("mplayer_42.mp3", DownloadFileName.from("https://dav.example.com/music/", "42"))
+        assertEquals("mplayer_42.mp3", DownloadFileName.from("", "42"))
+        // 非法百分号编码(URLDecoder 抛错)→ 回退
+        assertEquals("mplayer_42.mp3", DownloadFileName.from("https://x/%zz.mp3", "42"))
+        // 回退名里的 trackId 也要清洗非法字符
+        assertEquals("mplayer_a_b_c.mp3", DownloadFileName.from("https://x/", "a:b/c"))
+    }
+
+    @Test
+    fun filename_replaces_illegal_characters_and_appends_mp3() {
+        // %2F=/、%3A=:、%5C=\ 与 * 均为非法 → 替换为 _,无扩展名补 .mp3
+        assertEquals("a_b_c_d_e.mp3", DownloadFileName.from("https://x/a%2Fb*c%3Ad%5Ce", "42"))
+        assertEquals(
+            "无扩展名.mp3",
+            DownloadFileName.from("https://x/%E6%97%A0%E6%89%A9%E5%B1%95%E5%90%8D", "42"),
+        )
+    }
+
+    private companion object {
+        const val FAKE_BASIC = "Basic ZmFrZTpzZWNyZXQ="
+    }
+}

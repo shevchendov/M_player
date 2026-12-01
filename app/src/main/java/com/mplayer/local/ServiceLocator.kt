@@ -1,9 +1,11 @@
 package com.mplayer.local
 
 import android.content.Context
+import android.util.Base64
 import com.mplayer.local.data.db.ALL_MIGRATIONS
 import com.mplayer.local.data.db.AppDatabase
 import androidx.room.Room
+import com.mplayer.local.data.download.TrackDownloader
 import com.mplayer.local.data.source.HttpUrlTransport
 import com.mplayer.local.data.source.SourceConfigStore
 import com.mplayer.local.data.source.SourceManager
@@ -20,10 +22,16 @@ object ServiceLocator {
     private var playbackController: PlaybackController? = null
 
     @Volatile
+    private var sourceConfigStore: SourceConfigStore? = null
+
+    @Volatile
     private var sourceManager: SourceManager? = null
 
     @Volatile
     private var onlineUriResolver: OnlineUriResolver? = null
+
+    @Volatile
+    private var trackDownloader: TrackDownloader? = null
 
     fun database(context: Context): AppDatabase =
         database ?: synchronized(this) {
@@ -46,12 +54,19 @@ object ServiceLocator {
                 ?: PlaybackController(context.applicationContext).also { playbackController = it }
         }
 
+    /** 音源配置仓库单例(M3 Task 6 提取):sourceManager 的默认音源与 trackDownloader 的鉴权共用。 */
+    fun sourceConfigStore(context: Context): SourceConfigStore =
+        sourceConfigStore ?: synchronized(this) {
+            sourceConfigStore
+                ?: SourceConfigStore(context.applicationContext).also { sourceConfigStore = it }
+        }
+
     /** 音源管理器单例(M3 Task 5;Task 6 下载、Task 7 设置页也消费)。 */
     fun sourceManager(context: Context): SourceManager =
         sourceManager ?: synchronized(this) {
             sourceManager
                 ?: SourceManager(
-                    SourceConfigStore(context.applicationContext),
+                    sourceConfigStore(context.applicationContext),
                     HttpUrlTransport(),
                 ).also { sourceManager = it }
         }
@@ -73,4 +88,37 @@ object ServiceLocator {
                 ).also { onlineUriResolver = it }
             }
         }
+
+    /**
+     * 曲目下载器单例(M3 Task 6):Task 8 搜索/浏览 UI 的下载入口消费。
+     * Task 5 泄漏教训:applicationContext 必须在**闭包外**求值——
+     * 闭包存活于进程级单例,捕获原始 context 参数会永久滞留首个调用方。
+     */
+    fun trackDownloader(context: Context): TrackDownloader =
+        trackDownloader ?: synchronized(this) {
+            trackDownloader ?: run {
+                val appContext = context.applicationContext
+                TrackDownloader(
+                    context = appContext,
+                    manager = sourceManager(appContext),
+                    authHeaderFor = { sourceId -> webDavAuthHeader(appContext, sourceId) },
+                ).also { trackDownloader = it }
+            }
+        }
+
+    /** WebDAV 源的 Basic 鉴权头(与 WebDavSource 同规则:账密均空 = 未配置 → null);其余源不带头。 */
+    private fun webDavAuthHeader(appContext: Context, sourceId: String): String? {
+        if (sourceId != WEBDAV_SOURCE_ID) return null
+        val store = sourceConfigStore(appContext)
+        val user = store.webDavUser
+        val password = store.webDavPassword
+        if (user.isBlank() && password.isBlank()) return null
+        val token = Base64.encodeToString(
+            "$user:$password".toByteArray(Charsets.UTF_8),
+            Base64.NO_WRAP,
+        )
+        return "Basic $token"
+    }
+
+    private const val WEBDAV_SOURCE_ID = "webdav"
 }
