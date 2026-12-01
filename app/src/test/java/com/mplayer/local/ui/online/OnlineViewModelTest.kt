@@ -12,6 +12,7 @@ import com.mplayer.local.data.source.SourceManager
 import com.mplayer.local.data.source.SourceTrack
 import com.mplayer.local.data.source.webdav.WebDavSource
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
@@ -29,6 +30,8 @@ import org.robolectric.RobolectricTestRunner
  * [OnlineViewModel] 行为测试(Task 8):fake 可搜索源 + 真 [WebDavSource](scripted transport)
  * 组成 SourceManager;Main 换 UnconfinedTestDispatcher,VM 内 withContext(IO) 的阻塞段
  * 用轮询等待(SettingsViewModelTest 同款 awaitFlag 手法,零新增依赖)。
+ * 下载进度(方案 A):假 progress 用可变 backing map,[refreshProgress] 经 runBlocking 直调
+ * (内部切真实 IO),终态消费/去重守卫/键格式均有覆盖。
  */
 @RunWith(RobolectricTestRunner::class)
 class OnlineViewModelTest {
@@ -74,13 +77,15 @@ class OnlineViewModelTest {
         }
     }
 
-    /** 下载假动作:记录请求曲目并回放脚本结果(直接匹配 VM 的 suspend lambda 形参)。 */
+    /** 下载假动作:记录请求曲目与进度键并回放脚本结果(匹配 VM 的 2 参 suspend lambda 形参)。 */
     private class FakeDownload {
         val requested = mutableListOf<SourceTrack>()
+        val requestedKeys = mutableListOf<String?>()
         var result: TrackDownloader.Result = TrackDownloader.Result.STARTED
 
-        suspend operator fun invoke(track: SourceTrack): TrackDownloader.Result {
+        suspend operator fun invoke(track: SourceTrack, key: String?): TrackDownloader.Result {
             requested += track
+            requestedKeys += key
             return result
         }
     }
@@ -91,6 +96,9 @@ class OnlineViewModelTest {
     private lateinit var transport: FakeTransport
     private lateinit var manager: SourceManager
     private lateinit var fakeDownload: FakeDownload
+
+    /** 进度假快照的 backing map:VM 的 progress() 每次读取其当前内容拷贝(测试直接改写)。 */
+    private val fakeProgress = LinkedHashMap<String, Int>()
 
     /** 播放入口捕获:played = (入队曲目列表, 起播下标)。 */
     private var played: Pair<List<SourceTrack>, Int>? = null
@@ -113,6 +121,7 @@ class OnlineViewModelTest {
         webdav = WebDavSource(store, transport)
         manager = SourceManager(listOf(jamendo, webdav, custom))
         fakeDownload = FakeDownload()
+        fakeProgress.clear()
         played = null
     }
 
@@ -124,7 +133,8 @@ class OnlineViewModelTest {
     private fun newModel(): OnlineViewModel = OnlineViewModel(
         manager = manager,
         playSource = { tracks, index -> played = tracks to index },
-        download = { track -> fakeDownload(track) },
+        download = { track, key -> fakeDownload(track, key) },
+        progress = { fakeProgress.toMap() },
     )
 
     /** 轮询等待条件成立(withContext(IO) 为真实线程;超时返回最后一次状态)。 */
@@ -438,6 +448,115 @@ class OnlineViewModelTest {
             listOf("$BASE_URL/%E6%99%B4%E5%A4%A9.mp3"),
             fakeDownload.requested.map { it.trackId },
         )
+    }
+
+    // ---------- 下载进度(方案 A:App 内百分比) ----------
+
+    /** 公共前置:搜索结果 1 首 + 发起下载 + 等 STARTED 登记 key → 0(经真实 IO 协程,轮询等待)。 */
+    private fun startDownloadOfFirstResult(model: OnlineViewModel): OnlineUiState {
+        model.setQuery("x")
+        model.search()
+        awaitState(model) { it.results.isNotEmpty() }
+        model.downloadAt(0)
+        val s = awaitState(model) { it.downloadProgress.isNotEmpty() }
+        // 模拟 UI 的 2 秒自动消费,清掉 STARTED toast,避免干扰终态信号断言
+        model.consumeToast()
+        return s
+    }
+
+    @Test
+    fun download_key_is_source_and_track_id_in_search_mode() {
+        jamendo.pages += listOf(SourceTrack("jamendo", "1", "曲一"))
+        val model = newModel()
+
+        startDownloadOfFirstResult(model)
+
+        // 进度键 = sourceId:trackId(VM 登记的键与传给下载器的一致)
+        assertEquals(listOf("jamendo:1"), model.state.value.downloadProgress.keys.toList())
+        assertEquals(listOf("jamendo:1"), fakeDownload.requestedKeys)
+    }
+
+    @Test
+    fun download_key_is_entry_path_in_browse_mode() {
+        transport.script("PROPFIND", "$BASE_URL/", 207, ROOT_MULTISTATUS)
+        val model = newModel()
+        model.selectSource("webdav")
+        val entries = awaitState(model) { it.entries.isNotEmpty() }.entries
+        val fileIndex = entries.indexOfFirst { !it.isDirectory }
+        assertTrue(fileIndex >= 0)
+
+        model.downloadAt(fileIndex)
+        awaitState(model) { it.downloadProgress.isNotEmpty() }
+
+        // 浏览模式键 = entry.path(WebDAV 同源内唯一对应一个文件)
+        assertEquals(entries[fileIndex].path, model.state.value.downloadProgress.keys.single())
+        assertEquals(entries[fileIndex].path, fakeDownload.requestedKeys.single())
+    }
+
+    @Test
+    fun download_at_with_in_flight_key_does_not_enqueue_again() {
+        jamendo.pages += listOf(SourceTrack("jamendo", "1", "曲一"))
+        val model = newModel()
+        startDownloadOfFirstResult(model)
+        assertEquals(1, fakeDownload.requested.size)
+
+        model.downloadAt(0) // 同键在途:去重守卫,no-op 不二次入队
+
+        assertEquals(1, fakeDownload.requested.size)
+    }
+
+    @Test
+    fun refresh_progress_merges_running_percent_without_toast() {
+        jamendo.pages += listOf(SourceTrack("jamendo", "1", "曲一"))
+        val model = newModel()
+        startDownloadOfFirstResult(model)
+
+        fakeProgress["jamendo:1"] = 34
+        runBlocking { model.refreshProgress() }
+
+        assertEquals(mapOf("jamendo:1" to 34), model.state.value.downloadProgress)
+        assertNull(model.state.value.toast)
+    }
+
+    @Test
+    fun refresh_progress_done_consumes_key_and_toasts_done() {
+        jamendo.pages += listOf(SourceTrack("jamendo", "1", "曲一"))
+        val model = newModel()
+        startDownloadOfFirstResult(model)
+
+        fakeProgress["jamendo:1"] = 100
+        runBlocking { model.refreshProgress() }
+
+        // 100:一次性完成信号 → 键移除(UI 恢复 ⬇)+「下载完成」
+        assertTrue(model.state.value.downloadProgress.isEmpty())
+        assertEquals("下载完成", model.state.value.toast)
+    }
+
+    @Test
+    fun refresh_progress_failed_consumes_key_and_toasts_failed() {
+        jamendo.pages += listOf(SourceTrack("jamendo", "1", "曲一"))
+        val model = newModel()
+        startDownloadOfFirstResult(model)
+
+        fakeProgress["jamendo:1"] = -1
+        runBlocking { model.refreshProgress() }
+
+        // -1:一次性失败信号 → 键移除(UI 恢复 ⬇)+「下载失败」
+        assertTrue(model.state.value.downloadProgress.isEmpty())
+        assertEquals("下载失败", model.state.value.toast)
+    }
+
+    @Test
+    fun refresh_progress_empty_snapshot_keeps_running_entries() {
+        jamendo.pages += listOf(SourceTrack("jamendo", "1", "曲一"))
+        val model = newModel()
+        startDownloadOfFirstResult(model)
+
+        // 空快照(如入队宽限期内系统查询尚不可见):保留现值,不误清、不 toast
+        runBlocking { model.refreshProgress() }
+
+        assertEquals(mapOf("jamendo:1" to 0), model.state.value.downloadProgress)
+        assertNull(model.state.value.toast)
     }
 
     private companion object {

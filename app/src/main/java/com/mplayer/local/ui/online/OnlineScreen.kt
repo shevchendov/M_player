@@ -45,8 +45,11 @@ private const val TOAST_DISPLAY_MS = 2000L
  * - 顶栏 = 三源选择条(选中方括号实心,未选中置灰,风格同设置页档位切换);
  * - 选中源未配置 → 空态「未配置音源 [去设置]」;
  * - 搜索模式(Jamendo/自定义):搜索框(样式对齐 LibraryScreen)+ 结果列表
- *   (TrackRow 风格纯文字行,行尾下载键为纯矢量图标仅 canDownload 源显示,canLoadMore 时列表尾「加载更多」);
+ *   (TrackRow 风格纯文字行,行尾下载键为纯矢量图标仅 canDownload 源显示,canLoadMore 时列表尾「加载更多」;
+ *   下载中该位置替换为等宽百分比文本且不可点击,完成/失败恢复 ⬇ 图标);
  * - 浏览模式(WebDAV):当前路径标题 +「↑」上级 + 条目列表(目录行尾「/」,文件点按播放);
+ * - 进度轮询:在线页前台每秒经 [OnlineViewModel.refreshProgress] 拉一次系统下载器快照,
+ *   离开本组合即自动取消(VM 与下载器仍持有真相,重新进入自动接管);
  * - toast 非空时显示一行提示,出现 2 秒后自动调 [OnlineViewModel.consumeToast] 清除
  *   (LaunchedEffect + delay,单次提示不常驻)。
  */
@@ -57,6 +60,14 @@ fun OnlinePane(
 ) {
     val state by model.state.collectAsStateWithLifecycle()
     val c = MplayerTheme.colors
+
+    // 进度轮询:纯展示用,每秒一次(VM 内已切 IO);离开在线页随组合自动取消,下载不受影响
+    LaunchedEffect(Unit) {
+        while (true) {
+            model.refreshProgress()
+            delay(1000)
+        }
+    }
 
     // toast 自动清:内容变化重新计时,显示 2 秒后消费置空
     LaunchedEffect(state.toast) {
@@ -187,6 +198,7 @@ private fun SearchPane(state: OnlineUiState, model: OnlineViewModel) {
                         index = i,
                         track = track,
                         canDownload = model.selectedCanDownload,
+                        progressPercent = state.downloadProgress[downloadKeyOf(track)],
                         onClick = { model.playAt(i) },
                         onDownload = { model.downloadAt(i) },
                     )
@@ -261,6 +273,7 @@ private fun BrowsePane(state: OnlineUiState, model: OnlineViewModel) {
                     OnlineEntryRow(
                         entry = entry,
                         canDownload = model.selectedCanDownload,
+                        progressPercent = state.downloadProgress[entry.path],
                         onClick = { model.openEntry(entry) },
                         onDownload = { model.downloadAt(i) },
                     )
@@ -271,12 +284,17 @@ private fun BrowsePane(state: OnlineUiState, model: OnlineViewModel) {
     }
 }
 
-/** 在线曲目行(TrackRow 风格纯文字):序号 + 标题/艺术家,行尾下载键为矢量图标仅 canDownload 源显示。 */
+/**
+ * 在线曲目行(TrackRow 风格纯文字):序号 + 标题/艺术家,行尾下载键为矢量图标仅 canDownload 源显示。
+ * [progressPercent] 非空 = 下载中:48dp 热区替换为等宽百分比文本且**不可点击**(防重复入队),
+ * 固定 48dp 盒子保持行高稳定(标题列 weight(1f) 吸收宽度,无位移);null = 常规 ⬇ 下载键。
+ */
 @Composable
 private fun OnlineTrackRow(
     index: Int,
     track: SourceTrack,
     canDownload: Boolean,
+    progressPercent: Int?,
     onClick: () -> Unit,
     onDownload: () -> Unit,
 ) {
@@ -299,24 +317,42 @@ private fun OnlineTrackRow(
             Text(track.artist ?: "—", style = MplayerType.trackMeta, color = c.inkDim, maxLines = 1)
         }
         if (canDownload) {
-            // 下载键:纯矢量图标(⬇ 字形有 emoji 劫持风险,见 GlyphIcons.kt)+ 48dp 热区
-            Box(
-                modifier = Modifier
-                    .size(MinTouchSize)
-                    .clickable(onClick = onDownload),
-                contentAlignment = Alignment.Center,
-            ) {
-                DownloadIcon(color = c.ink, size = 16.dp)
+            if (progressPercent != null) {
+                // 下载中:等宽百分比,不可点击;48dp 盒子尺寸不变,行高/热区稳定
+                Box(
+                    modifier = Modifier.size(MinTouchSize),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "$progressPercent%",
+                        style = MplayerType.trackMeta,
+                        color = c.ink,
+                    )
+                }
+            } else {
+                // 下载键:纯矢量图标(⬇ 字形有 emoji 劫持风险,见 GlyphIcons.kt)+ 48dp 热区
+                Box(
+                    modifier = Modifier
+                        .size(MinTouchSize)
+                        .clickable(onClick = onDownload),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    DownloadIcon(color = c.ink, size = 16.dp)
+                }
             }
         }
     }
 }
 
-/** 目录/文件条目行:目录行尾「/」整行下钻;文件点按播放,行尾下载键(矢量图标)。 */
+/**
+ * 目录/文件条目行:目录行尾「/」整行下钻;文件点按播放,行尾下载键(矢量图标)。
+ * [progressPercent] 语义同 [OnlineTrackRow]:非空 = 下载中(百分比、不可点击),null = 常规 ⬇。
+ */
 @Composable
 private fun OnlineEntryRow(
     entry: SourceEntry,
     canDownload: Boolean,
+    progressPercent: Int?,
     onClick: () -> Unit,
     onDownload: () -> Unit,
 ) {
@@ -336,14 +372,28 @@ private fun OnlineEntryRow(
             modifier = Modifier.weight(1f),
         )
         if (!entry.isDirectory && canDownload) {
-            // 下载键:纯矢量图标(⬇ 字形有 emoji 劫持风险,见 GlyphIcons.kt)+ 48dp 热区
-            Box(
-                modifier = Modifier
-                    .size(MinTouchSize)
-                    .clickable(onClick = onDownload),
-                contentAlignment = Alignment.Center,
-            ) {
-                DownloadIcon(color = c.ink, size = 16.dp)
+            if (progressPercent != null) {
+                // 下载中:等宽百分比,不可点击;48dp 盒子尺寸不变,行高/热区稳定
+                Box(
+                    modifier = Modifier.size(MinTouchSize),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "$progressPercent%",
+                        style = MplayerType.trackMeta,
+                        color = c.ink,
+                    )
+                }
+            } else {
+                // 下载键:纯矢量图标(⬇ 字形有 emoji 劫持风险,见 GlyphIcons.kt)+ 48dp 热区
+                Box(
+                    modifier = Modifier
+                        .size(MinTouchSize)
+                        .clickable(onClick = onDownload),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    DownloadIcon(color = c.ink, size = 16.dp)
+                }
             }
         }
     }

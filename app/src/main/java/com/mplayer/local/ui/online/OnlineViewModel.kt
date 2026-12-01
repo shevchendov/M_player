@@ -16,6 +16,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -23,7 +24,10 @@ import kotlinx.coroutines.withContext
  * 在线 Tab UI 状态(M3 Task 8):
  * - [browsePath] 非空 = WebDAV 浏览模式当前路径("" = 根目录),null = 搜索模式;
  * - [toast] 单次提示(下载结果等),UI 展示后经 [OnlineViewModel.consumeToast] 置空;
- * - [errorMessage] 中文错误(搜索/浏览失败),UI 一行文本展示。
+ * - [errorMessage] 中文错误(搜索/浏览失败),UI 一行文本展示;
+ * - [downloadProgress] 在途下载进度表:key = 进度键(搜索模式 `sourceId:trackId`,
+ *   浏览模式 entry.path),值 0..100 = 展示百分比,-1 = 一次性失败信号
+ *   (由 [OnlineViewModel.refreshProgress] 消费:移除键 + toast,从不入库展示)。
  */
 data class OnlineUiState(
     val sourceIds: List<String> = emptyList(),
@@ -37,6 +41,7 @@ data class OnlineUiState(
     val entries: List<SourceEntry> = emptyList(),
     val errorMessage: String? = null,
     val toast: String? = null,
+    val downloadProgress: Map<String, Int> = emptyMap(),
 )
 
 /**
@@ -49,14 +54,17 @@ data class OnlineUiState(
  * - 播放:[playAt] 整页结果入队从 index 起播;浏览文件**只播点击的那一个**
  *   (单曲入队替换:M3 v1 简化,不做整目录批量入队 —— YAGNI,需要时再扩展);
  * - 下载:[downloadAt] 经 Dispatchers.IO 调注入的 download(TrackDownloader 为阻塞 IO),
- *   结果以 [OnlineUiState.toast] 单次提示。
+ *   结果以 [OnlineUiState.toast] 单次提示;STARTED 时以进度键登记 [OnlineUiState.downloadProgress] → 0,
+ *   [refreshProgress] 每秒轮询系统下载器刷新百分比,终态消费为「下载完成/下载失败」toast。
  *
  * 依赖全部以 lambda/对象注入:UI 线程只读写状态,网络在 IO 协程。
  */
 class OnlineViewModel(
     private val manager: SourceManager,
     private val playSource: (List<SourceTrack>, Int) -> Unit,
-    private val download: suspend (SourceTrack) -> TrackDownloader.Result,
+    private val download: suspend (SourceTrack, String?) -> TrackDownloader.Result,
+    /** 进度快照注入点:默认空表(历史调用方/测试零接入时零开销)。 */
+    private val progress: () -> Map<String, Int> = { emptyMap() },
 ) : ViewModel() {
 
     private val _state = MutableStateFlow(initialState(manager))
@@ -195,30 +203,88 @@ class OnlineViewModel(
     /**
      * 下载第 index 项:搜索模式取 results;浏览模式取该文件条目(WebDAV buildFileUrl 直链)。
      * 在 Dispatchers.IO 执行(下载器 resolve 为阻塞 IO),结果以单次 toast 提示。
+     *
+     * 进度键:搜索模式 = [downloadKeyOf](sourceId:trackId);浏览模式 = entry.path ——
+     * 浏览模式仅 WebDAV,同一源内 path 唯一对应一个文件,直接作键即可对账与去重。
+     * 去重守卫:键已在进度表(在途下载)→ no-op,不重复入队。
      */
     fun downloadAt(index: Int) {
+        val s = _state.value
+        val entry = s.entries.getOrNull(index)
         val track = when {
-            _state.value.browsePath != null ->
-                entryToTrack(_state.value.entries.getOrNull(index) ?: return) ?: return
+            s.browsePath != null -> entryToTrack(entry) ?: return
 
-            else -> _state.value.results.getOrNull(index)
+            else -> s.results.getOrNull(index)
         } ?: return
+        val key = if (s.browsePath != null) entry?.path ?: return else downloadKeyOf(track)
+        if (s.downloadProgress.containsKey(key)) return // 去重:在途下载不重复入队
         viewModelScope.launch(Dispatchers.IO) {
             val result = try {
-                download(track)
+                download(track, key)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 // 下载器已收敛异常,这里兜底意外抛出,UI 永远拿到一行 toast
                 TrackDownloader.Result.FAILED
             }
-            _state.value = _state.value.copy(
-                toast = when (result) {
-                    TrackDownloader.Result.STARTED -> TOAST_STARTED
-                    TrackDownloader.Result.NOT_ALLOWED -> TOAST_NOT_ALLOWED
-                    TrackDownloader.Result.FAILED -> TOAST_FAILED
-                },
-            )
+            // 原子合并(进度合并不用 .value 读改写,防与轮询合并并发丢更新):
+            // STARTED 登记 key → 0;NOT_ALLOWED/FAILED 不登记(无进度条目,仅 toast)
+            _state.update { st ->
+                st.copy(
+                    toast = when (result) {
+                        TrackDownloader.Result.STARTED -> TOAST_STARTED
+                        TrackDownloader.Result.NOT_ALLOWED -> TOAST_NOT_ALLOWED
+                        TrackDownloader.Result.FAILED -> TOAST_FAILED
+                    },
+                    downloadProgress = if (result == TrackDownloader.Result.STARTED) {
+                        st.downloadProgress + (key to 0)
+                    } else {
+                        st.downloadProgress
+                    },
+                )
+            }
+        }
+    }
+
+    /**
+     * 轮询系统下载器进度并合并进 [OnlineUiState.downloadProgress](在线页 ticker 每秒调用)。
+     *
+     * 时序契约:UI ticker 顺序 await 本方法(每次完成才发起下一次),不存在重入,
+     * 无需重入守卫;**不要从多处调用**本方法。
+     *
+     * 合并规则(-1/100 为一次性信号,消费即移除键,从不入库展示):
+     * - 快照值 -1 → 移除键 + toast「下载失败」;100 → 移除键 + toast「下载完成」;
+     * - 其余值(0..99)→ 刷新该键;快照缺失的键(宽限期内系统查询尚不可见)保留现值防闪烁;
+     * - 快照与现表全空 → 直接返回,不触发状态写入。
+     *
+     * 线程:DownloadManager.query 是 binder 调用,查询段固定切 Dispatchers.IO(卡顿/ANR 防御)。
+     * 无变化合并无需手写变更检测:StateFlow 对相等的 data class 值自动去重,不触发多余重组。
+     */
+    suspend fun refreshProgress() {
+        val snap = withContext(Dispatchers.IO) { progress() }
+        if (snap.isEmpty() && _state.value.downloadProgress.isEmpty()) return
+        _state.update { s ->
+            var failed = false
+            var done = false
+            val merged = LinkedHashMap<String, Int>(s.downloadProgress.size)
+            for ((key, old) in s.downloadProgress) {
+                when (val fresh = snap[key]) {
+                    PROGRESS_FAILED -> failed = true // -1:一次性失败信号,移除 + toast
+
+                    PROGRESS_DONE -> done = true // 100:一次性完成信号,移除 + toast
+
+                    null -> merged[key] = old // 快照缺失:保留现值(宽限期/时序窗口)
+
+                    else -> merged[key] = fresh
+                }
+            }
+            // 同一拍多任务终态:失败优先提示;无终态则保留在展示中的 toast 不打断
+            val toast = when {
+                failed -> TOAST_FAILED
+                done -> TOAST_DONE
+                else -> s.toast
+            }
+            s.copy(downloadProgress = merged, toast = toast)
         }
     }
 
@@ -298,6 +364,11 @@ class OnlineViewModel(
         const val TOAST_STARTED = "下载已开始"
         const val TOAST_NOT_ALLOWED = "该曲目不支持下载"
         const val TOAST_FAILED = "下载失败"
+        const val TOAST_DONE = "下载完成"
+
+        /** 进度终态信号(与 TrackDownloader.progressSnapshot 的约定一致)。 */
+        const val PROGRESS_DONE = 100
+        const val PROGRESS_FAILED = -1
 
         fun initialState(manager: SourceManager): OnlineUiState {
             val sources = manager.all
@@ -310,3 +381,10 @@ class OnlineViewModel(
         }
     }
 }
+
+/**
+ * 下载进度键:搜索模式曲目 = `sourceId:trackId`(UI 与 [com.mplayer.local.data.download.TrackDownloader]
+ * 间的进度对账键与去重键;同一曲目跨页/刷新间稳定)。浏览模式的键不走此规则,直接用 entry.path
+ * (见 [OnlineViewModel.downloadAt] 的 KDoc)。
+ */
+fun downloadKeyOf(track: SourceTrack): String = "${track.sourceId}:${track.trackId}"

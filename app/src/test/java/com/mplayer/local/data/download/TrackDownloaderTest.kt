@@ -29,6 +29,8 @@ import org.robolectric.shadows.ShadowMediaScannerConnection
  * - resolve 失败/平台不允许 → 对应 Result 且不 enqueue;
  * - 正常路径 → enqueue 参数(URL/标题/描述/目标文件名/鉴权头/计量网络);
  * - 完成广播 → 查本地路径并触发 MediaScanner 扫描(ShadowDownloadManager + ShadowMediaScannerConnection);
+ * - 下载进度快照:注入假状态查询/假时钟,覆盖 RUNNING 百分比、总量未知、终态一次性上报、
+ *   单任务查询异常隔离、入队宽限期、无键不跟踪、空闲零查询;
  * - [DownloadFileName.from] 的解码/回退/非法字符/补扩展名规则。
  */
 @RunWith(RobolectricTestRunner::class)
@@ -57,6 +59,21 @@ class TrackDownloaderTest {
     private val source = FakeSource("webdav", "WebDAV")
     private val manager = SourceManager(listOf(source))
     private val context = ApplicationProvider.getApplicationContext<Context>()
+
+    /** 可脚本化的状态查询假体:按 downloadId 回放 [DownloadStatus](未配置 = 游标空),记录查询次数。 */
+    private class FakeStatusQuery {
+        val queries = mutableListOf<Long>()
+        private val statuses = mutableMapOf<Long, DownloadStatus>()
+
+        fun put(id: Long, status: DownloadStatus) {
+            statuses[id] = status
+        }
+
+        operator fun invoke(id: Long): DownloadStatus? {
+            queries += id
+            return statuses[id]
+        }
+    }
 
     @Before
     fun grantSelfDeclaredReceiverPermission() {
@@ -214,6 +231,171 @@ class TrackDownloaderTest {
 
         shadowOf(requestOf(0L)).setStatus(DownloadManager.STATUS_SUCCESSFUL)
         assertEquals("晴天 版.mp3", File(downloader.localPathOf(0L)!!).name)
+    }
+
+    // ---------- 下载进度快照(progressSnapshot) ----------
+
+    /** 进度测试公共前置:URL 可解析 + 注入假状态查询/假时钟,发起一个带进度键的下载(downloadId = 0)。 */
+    private fun progressDownloader(
+        query: FakeStatusQuery,
+        now: () -> Long = { 1_000L },
+    ): TrackDownloader {
+        source.downloadUrl = "https://dl.example.com/42.mp3"
+        return TrackDownloader(
+            context = context,
+            manager = manager,
+            authHeaderFor = webDavAuth,
+            queryStatusOrNull = { query(it) },
+            nowMs = now,
+        )
+    }
+
+    @Test
+    fun progress_running_reports_byte_ratio_percent() = runTest {
+        val query = FakeStatusQuery()
+        val downloader = progressDownloader(query)
+        downloader.download(track("webdav"), "webdav:42") // downloadId = 0
+        query.put(0L, DownloadStatus(DownloadManager.STATUS_RUNNING, 340L, 1_000L))
+
+        assertEquals(mapOf("webdav:42" to 34), downloader.progressSnapshot())
+
+        // 非终态不解除跟踪:下一拍继续在途,可反复回报
+        query.put(0L, DownloadStatus(DownloadManager.STATUS_RUNNING, 990L, 1_000L))
+        assertEquals(mapOf("webdav:42" to 99), downloader.progressSnapshot())
+    }
+
+    @Test
+    fun progress_bytes_over_total_clamps_to_99() = runTest {
+        val query = FakeStatusQuery()
+        val downloader = progressDownloader(query)
+        downloader.download(track("webdav"), "webdav:42")
+        // 真机 ROM 可能上报已下载字节 > 总字节:钳到 99,终态 100 只由 STATUS_SUCCESSFUL 给出
+        query.put(0L, DownloadStatus(DownloadManager.STATUS_RUNNING, 1_500L, 1_000L))
+
+        assertEquals(mapOf("webdav:42" to 99), downloader.progressSnapshot())
+    }
+
+    @Test
+    fun progress_unknown_total_reports_zero_without_crash() = runTest {
+        val query = FakeStatusQuery()
+        val downloader = progressDownloader(query)
+        downloader.download(track("webdav"), "k1") // downloadId = 0
+        downloader.download(track("webdav"), "k2") // downloadId = 1
+        query.put(0L, DownloadStatus(DownloadManager.STATUS_RUNNING, 100L, 0L))
+        query.put(1L, DownloadStatus(DownloadManager.STATUS_RUNNING, 100L, -1L))
+
+        // 总量未知(-1/0,真机 ROM 常见):报 0,除零不可能发生
+        assertEquals(mapOf("k1" to 0, "k2" to 0), downloader.progressSnapshot())
+    }
+
+    @Test
+    fun progress_successful_reports_100_exactly_once_then_untracks() = runTest {
+        val query = FakeStatusQuery()
+        val downloader = progressDownloader(query)
+        downloader.download(track("webdav"), "webdav:42")
+        query.put(0L, DownloadStatus(DownloadManager.STATUS_SUCCESSFUL, 1_000L, 1_000L))
+
+        assertEquals(mapOf("webdav:42" to 100), downloader.progressSnapshot())
+
+        // 终态恰好上报一次:已解除跟踪,第二次为空且走快路径零查询
+        val queriesAfterFirst = query.queries.size
+        assertTrue(downloader.progressSnapshot().isEmpty())
+        assertEquals(queriesAfterFirst, query.queries.size)
+    }
+
+    @Test
+    fun progress_failed_reports_minus1_exactly_once_then_untracks() = runTest {
+        val query = FakeStatusQuery()
+        val downloader = progressDownloader(query)
+        downloader.download(track("webdav"), "webdav:42")
+        query.put(0L, DownloadStatus(DownloadManager.STATUS_FAILED, 100L, 1_000L))
+
+        assertEquals(mapOf("webdav:42" to -1), downloader.progressSnapshot())
+
+        val queriesAfterFirst = query.queries.size
+        assertTrue(downloader.progressSnapshot().isEmpty())
+        assertEquals(queriesAfterFirst, query.queries.size)
+    }
+
+    @Test
+    fun progress_query_throw_for_one_id_skips_only_that_id() = runTest {
+        source.downloadUrl = "https://dl.example.com/42.mp3"
+        // 注入「id 0 必抛、其余正常回报」的查询假体(单任务异常不得炸整轮轮询)
+        val downloader = TrackDownloader(
+            context = context,
+            manager = manager,
+            authHeaderFor = webDavAuth,
+            queryStatusOrNull = { id ->
+                if (id == 0L) throw IllegalStateException("ROM 查询炸了")
+                DownloadStatus(DownloadManager.STATUS_RUNNING, 500L, 1_000L)
+            },
+        )
+        downloader.download(track("webdav"), "k1") // downloadId = 0(该任务查询必抛)
+        downloader.download(track("webdav"), "k2") // downloadId = 1
+
+        assertEquals(mapOf("k2" to 50), downloader.progressSnapshot())
+    }
+
+    @Test
+    fun progress_cursor_empty_within_grace_skips_without_false_failure() = runTest {
+        val query = FakeStatusQuery() // 恒查不到 = 游标空
+        var now = 1_000L
+        val downloader = TrackDownloader(
+            context = context,
+            manager = manager,
+            authHeaderFor = webDavAuth,
+            queryStatusOrNull = { query(it) },
+            nowMs = { now },
+        )
+        source.downloadUrl = "https://dl.example.com/42.mp3"
+        downloader.download(track("webdav"), "webdav:42")
+        now = 10_999L // 入队后 10s 内:宽限期
+
+        assertTrue(downloader.progressSnapshot().isEmpty())
+        assertTrue(query.queries.isNotEmpty()) // 查了,但宽限期内不误报失败
+    }
+
+    @Test
+    fun progress_cursor_empty_after_grace_reports_failed_once() = runTest {
+        val query = FakeStatusQuery() // 恒查不到 = 游标空(任务被系统清除等)
+        var now = 1_000L
+        val downloader = TrackDownloader(
+            context = context,
+            manager = manager,
+            authHeaderFor = webDavAuth,
+            queryStatusOrNull = { query(it) },
+            nowMs = { now },
+        )
+        source.downloadUrl = "https://dl.example.com/42.mp3"
+        downloader.download(track("webdav"), "webdav:42")
+        now = 11_000L // 恰好满 10s:宽限期已过
+
+        assertEquals(mapOf("webdav:42" to -1), downloader.progressSnapshot())
+
+        // 一次性上报后解除跟踪:第二次空且零查询
+        val queriesAfterFirst = query.queries.size
+        assertTrue(downloader.progressSnapshot().isEmpty())
+        assertEquals(queriesAfterFirst, query.queries.size)
+    }
+
+    @Test
+    fun download_without_progress_key_is_never_tracked() = runTest {
+        val query = FakeStatusQuery()
+        val downloader = progressDownloader(query)
+        downloader.download(track("webdav")) // 无进度键:历史调用形态
+        query.put(0L, DownloadStatus(DownloadManager.STATUS_RUNNING, 500L, 1_000L))
+
+        assertTrue(downloader.progressSnapshot().isEmpty())
+        assertTrue(query.queries.isEmpty()) // 快路径:零查询
+    }
+
+    @Test
+    fun progress_snapshot_without_tracked_downloads_queries_nothing() = runTest {
+        val query = FakeStatusQuery()
+        val downloader = progressDownloader(query)
+
+        assertTrue(downloader.progressSnapshot().isEmpty())
+        assertTrue(query.queries.isEmpty()) // 快路径:空闲零开销
     }
 
     // ---------- DownloadFileName ----------

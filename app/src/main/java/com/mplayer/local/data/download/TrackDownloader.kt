@@ -31,11 +31,20 @@ import kotlinx.coroutines.CancellationException
  * 单例保证进程内只注册一次。收到 ACTION_DOWNLOAD_COMPLETE 后只处理本类发起的 downloadId,
  * 查到成功任务的本地路径后触发 MediaScanner 扫描;广播与查询异常静默忽略,
  * 完成通知由 DownloadManager 自带(VISIBILITY_VISIBLE_NOTIFY_COMPLETED)。
+ *
+ * 下载进度(App 内百分比,方案 A):[download] 传 progressKey 时把 downloadId → (进度键, 入队时刻)
+ * 记入跟踪表;[progressSnapshot] 由在线页 ticker 每秒调用,查询系统下载器回报百分比给 VM。
+ * 终态(成功/失败/任务被清)恰好上报一次后即解除跟踪;真实查询整体 try/catch,
+ * 任何 ROM 差异异常都收敛为「查不到」,由宽限期逻辑兜底,单个任务异常不炸整轮轮询。
  */
 class TrackDownloader(
     context: Context,
     private val manager: SourceManager,
     private val authHeaderFor: (String) -> String? = { null },
+    /** 单任务状态查询注入点(单测用):null = 走真实 DownloadManager 查询(见 [queryStatus])。 */
+    private val queryStatusOrNull: ((Long) -> DownloadStatus?)? = null,
+    /** 时钟注入点(单测用):入队宽限期判定取当前时刻。 */
+    private val nowMs: () -> Long = System::currentTimeMillis,
 ) {
 
     enum class Result { STARTED, NOT_ALLOWED, FAILED }
@@ -48,6 +57,12 @@ class TrackDownloader(
 
     /** 本类发起过的 downloadId,完成广播先在此过滤,避免误处理未知任务。 */
     private val enqueuedIds: MutableSet<Long> = ConcurrentHashMap.newKeySet()
+
+    /** 进度跟踪表:downloadId → (进度键, 入队时刻)。仅 [download] 带 progressKey 时记录。 */
+    private val tracked: ConcurrentHashMap<Long, Enqueued> = ConcurrentHashMap()
+
+    /** 进度跟踪条目:[Enqueued.key] = UI 展示/去重键,[Enqueued.enqueuedAtMs] = 入队时刻(宽限期判定)。 */
+    private data class Enqueued(val key: String, val enqueuedAtMs: Long)
 
     /** 完成广播处理:查成功任务的本地路径 → MediaScanner 扫描(仅胶水,核心在 [localPathOf])。 */
     private val downloadCompleteReceiver = object : BroadcastReceiver() {
@@ -73,11 +88,15 @@ class TrackDownloader(
     /**
      * 发起下载;任何异常收敛为 [Result.FAILED],不向 UI 抛出。
      * 注意 resolve 含阻塞网络 IO,调用方应放在合适的协程上下文执行。
+     * [progressKey] 非空时记录 downloadId → 进度键映射([progressSnapshot] 据此回报百分比);
+     * 为空(历史调用方默认)则完全不跟踪进度。
      */
-    suspend fun download(track: SourceTrack): Result = try {
+    suspend fun download(track: SourceTrack, progressKey: String? = null): Result = try {
         val url = manager.resolveDownloadUrlFor(track.sourceId, track.trackId)
             ?: return Result.NOT_ALLOWED
-        enqueuedIds.add(enqueueDownload(track, url))
+        val id = enqueueDownload(track, url)
+        enqueuedIds.add(id)
+        if (progressKey != null) tracked[id] = Enqueued(progressKey, nowMs())
         Result.STARTED
     } catch (e: CancellationException) {
         throw e
@@ -93,6 +112,69 @@ class TrackDownloader(
         queryLocalPath(downloadId)
     } catch (e: Exception) {
         null
+    }
+
+    // ---------- 下载进度(App 内百分比) ----------
+
+    /**
+     * 在途下载进度快照:进度键 → 展示百分比。在线页 ticker 每秒调一次(经 VM 切 IO 调度)。
+     *
+     * 语义与防御:
+     * - 快路径:无在途任务直接返回空表,**不做任何查询**(空闲零开销);
+     * - 终态恰好上报一次:STATUS_SUCCESSFUL → 100、STATUS_FAILED → -1,上报后立即解除跟踪,
+     *   之后快照不再含该键(UI 恢复 ⬇ 图标,绝不重复 toast);
+     * - PENDING/RUNNING/PAUSED → 字节比取整并 clamp 0..99:总量未知(真机 ROM 常见 -1/0)时报 0;
+     *   终态 100/-1 永不经过除法,除零不可能发生;
+     * - 游标为空:入队后 [ENQUEUE_GRACE_MS] 内系统查询可能还看不到任务(入队可见性竞态),
+     *   宽限期内跳过该任务不误报;超期仍查不到 → 视为任务已被系统清除,报 -1 并解除跟踪;
+     * - 单个任务的查询异常只跳过该任务,不影响其余(直接迭代 ConcurrentHashMap,弱一致,
+     *   迭代期间移除安全)。
+     *
+     * 线程要求:**必须在非主线程调用** —— DownloadManager.query 是 binder 调用,
+     * 主线程直呼会卡顿乃至 ANR(VM 侧已包 Dispatchers.IO)。
+     */
+    fun progressSnapshot(): Map<String, Int> {
+        if (tracked.isEmpty()) return emptyMap()
+        val snapshot = LinkedHashMap<String, Int>()
+        for ((id, enqueued) in tracked) {
+            val status = try {
+                statusQuery(id)
+            } catch (e: Exception) {
+                continue // 该任务查询本身抛异常(ROM 差异/测试假体):只跳过它
+            }
+            if (status == null) {
+                // 游标空:宽限期内视为入队可见性竞态,静默跳过;超期 → 任务被清,一次性报失败
+                if (nowMs() - enqueued.enqueuedAtMs < ENQUEUE_GRACE_MS) continue
+                snapshot[enqueued.key] = PROGRESS_FAILED
+                tracked.remove(id)
+                continue
+            }
+            when (status.status) {
+                DownloadManager.STATUS_SUCCESSFUL -> {
+                    snapshot[enqueued.key] = PROGRESS_DONE
+                    tracked.remove(id)
+                }
+
+                DownloadManager.STATUS_FAILED -> {
+                    snapshot[enqueued.key] = PROGRESS_FAILED
+                    tracked.remove(id)
+                }
+
+                else -> {
+                    // PENDING/RUNNING/PAUSED:总量未知(≤0)时报 0;否则字节比 clamp 0..99
+                    // (Long 运算防溢出,coerce 用 Long 边界,回传 Int 展示值)
+                    val percent = if (status.bytesTotal <= 0) {
+                        0
+                    } else {
+                        ((status.bytesSoFar * 100) / status.bytesTotal)
+                            .coerceIn(0L, 99L)
+                            .toInt()
+                    }
+                    snapshot[enqueued.key] = percent
+                }
+            }
+        }
+        return snapshot
     }
 
     // ---------- 私有工具 ----------
@@ -128,6 +210,38 @@ class TrackDownloader(
         }
     }
 
+    /** 单任务状态查询:注入优先(单测),否则走真实实现。 */
+    private fun statusQuery(id: Long): DownloadStatus? {
+        val injected = queryStatusOrNull ?: return queryStatus(id)
+        return injected(id)
+    }
+
+    /**
+     * 真实状态实现:DownloadManager 查单任务的 status/已下载字节/总字节;
+     * 整体 try/catch,任何异常(ROM 差异、列缺失)收敛为 null,由宽限期逻辑兜底。
+     */
+    private fun queryStatus(id: Long): DownloadStatus? = try {
+        downloadManager.query(DownloadManager.Query().setFilterById(id)).use { cursor ->
+            if (!cursor.moveToFirst()) {
+                null
+            } else {
+                DownloadStatus(
+                    status = cursor.getInt(
+                        cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS),
+                    ),
+                    bytesSoFar = cursor.getLong(
+                        cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR),
+                    ),
+                    bytesTotal = cursor.getLong(
+                        cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES),
+                    ),
+                )
+            }
+        }
+    } catch (e: Exception) {
+        null
+    }
+
     /**
      * 本地 uri → 可扫描路径。file://(公共 Music/M_PLAYER 落点的常规形态,真机 DownloadProvider
      * 对 DESTINATION_FILE_URI 上报 file uri)直接取路径;content://(个别系统版本上报媒体 uri)
@@ -151,8 +265,26 @@ class TrackDownloader(
     private companion object {
         const val DIR_NAME = "M_PLAYER"
         const val AUTH_HEADER = "Authorization"
+
+        /** 入队可见性宽限期:刚入队的任务在系统查询中可能暂不可见,期间游标空不误报失败。 */
+        const val ENQUEUE_GRACE_MS = 10_000L
+
+        /** 进度终态信号:100 = 完成,-1 = 失败(一次性上报后解除跟踪)。 */
+        const val PROGRESS_DONE = 100
+        const val PROGRESS_FAILED = -1
     }
 }
+
+/**
+ * 单个下载任务的状态快照(进度查询注入点的返回类型,取值与 DownloadManager.Cursor 列一一对应)。
+ * 声明为 `public` 仅为编译约束:公开构造器签名暴露此类型,private/internal 均报
+ * EXPOSED_PARAMETER_TYPE;本体只是不可变数据载体,语义仍属模块内实现细节,勿在别处滥用。
+ */
+data class DownloadStatus(
+    val status: Int,
+    val bytesSoFar: Long,
+    val bytesTotal: Long,
+)
 
 /**
  * 下载文件名推导:URL 去 query 取末段并 URL 解码(还原中文/空格);
