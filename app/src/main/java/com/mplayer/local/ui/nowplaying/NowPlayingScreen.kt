@@ -146,10 +146,11 @@ fun NowPlayingScreen(
             }
         }
 
-        // 歌词区(中间弹性高度;无歌词时 暂无歌词 占位)
+        // 歌词区(中间弹性高度;无歌词时黑胶唱盘补位,播放状态驱动盘转动)
         LyricsPane(
             lyrics = lyrics,
             positionMs = state.positionMs,
+            isPlaying = state.isPlaying,
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f),

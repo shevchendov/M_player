@@ -12,7 +12,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -45,14 +44,20 @@ fun activeLineIndex(lines: List<LrcLine>, positionMs: Long): Int {
 /**
  * 歌词区(设计 §6 草图②):
  * Synced → LazyColumn 逐行,当前行 ink 加粗 + 自动滚动(上下大 padding 近似居中);
- * Plain → 整段展示;无歌词 → 居中 暂无歌词。
+ * Plain → 整段展示;无歌词 → 线稿黑胶唱盘补位([VinylPlaceholder]:播放匀转、暂停缓停、
+ * 切歌不重置相位),「暂无歌词」降为盘下注脚。
  */
 @Composable
-fun LyricsPane(lyrics: Lyrics?, positionMs: Long, modifier: Modifier = Modifier) {
+fun LyricsPane(
+    lyrics: Lyrics?,
+    positionMs: Long,
+    isPlaying: Boolean = false,
+    modifier: Modifier = Modifier,
+) {
     val c = MplayerTheme.colors
     Box(modifier.fillMaxSize()) {
         when (lyrics) {
-            null -> CenteredMessage("暂无歌词")
+            null -> VinylPlaceholder(isPlaying, Modifier.fillMaxSize())
 
             is Lyrics.Plain -> Text(
                 text = lyrics.text,
@@ -94,12 +99,5 @@ fun LyricsPane(lyrics: Lyrics?, positionMs: Long, modifier: Modifier = Modifier)
                 }
             }
         }
-    }
-}
-
-@Composable
-private fun CenteredMessage(message: String) {
-    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-        Text(text = message, style = MplayerType.sectionTab, color = MplayerTheme.colors.inkDim)
     }
 }
