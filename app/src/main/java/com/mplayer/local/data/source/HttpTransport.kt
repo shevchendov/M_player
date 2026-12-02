@@ -1,8 +1,17 @@
 package com.mplayer.local.data.source
 
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.io.InputStream
 import java.net.HttpURLConnection
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.net.URL
+import java.util.Locale
+import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.SSLSocketFactory
 
 /**
  * HTTP 抽象(不引第三方网络库):实现方负责建立连接并读回响应体。
@@ -38,6 +47,10 @@ interface HttpTransport {
 class HttpUrlTransport : HttpTransport {
 
     override fun execute(request: HttpTransport.Request): HttpTransport.Response {
+        // 非标准方法(PROPFIND/REPORT 等):Android 平台 OkHttp 与 JDK 的
+        // HttpURLConnection.setRequestMethod 白名单都拒绝,秒抛 ProtocolException
+        // 且请求不出门 —— 必须走 Socket 级手写路径(WebDAV 浏览依赖)
+        if (request.method.uppercase(Locale.ROOT) !in STANDARD_METHODS) return rawExecute(request)
         // 评审修复 A3:两类场景需手动跟随重定向 ——
         // ① 请求带 Authorization:JDK 自动跟随会原样保留凭证头,302 指向哪账密发到哪;
         // ② 非 GET/HEAD(如 PROPFIND):HttpURLConnection 自动跟随本就不生效,原样报 3xx。
@@ -114,10 +127,155 @@ class HttpUrlTransport : HttpTransport {
         return norm(ua) == norm(ub)
     }
 
+    /**
+     * 非标准 HTTP 方法的 Socket 级直发路径:单请求单连接(Connection: close),
+     * 显式 identity 禁压缩(raw 路径不解析 gzip);https 走平台默认 SSLSocketFactory
+     * (证书链校验)+ 默认主机名校验器,不弱化。
+     */
+    private fun rawExecute(request: HttpTransport.Request): HttpTransport.Response =
+        rawOnce(request.url, request.method, request.headers)
+
+    /** 发起一次 raw 请求并读完整响应(连接不复用,读尽即关)。 */
+    private fun rawOnce(url: String, method: String, headers: Map<String, String>): HttpTransport.Response {
+        val parsed = URL(url)
+        val secure = parsed.protocol == "https"
+        val port = if (parsed.port != -1) parsed.port else if (secure) 443 else 80
+        val socket = if (secure) {
+            val s = SSLSocketFactory.getDefault().createSocket() as SSLSocket
+            try {
+                s.connect(InetSocketAddress(parsed.host, port), CONNECT_TIMEOUT_MS)
+                s.soTimeout = READ_TIMEOUT_MS
+                s.startHandshake()
+                // 证书链已由默认工厂校验;主机名再过平台默认校验器(双保险,不弱化)
+                if (!HttpsURLConnection.getDefaultHostnameVerifier().verify(parsed.host, s.session)) {
+                    throw IOException("TLS 主机名校验失败: ${parsed.host}")
+                }
+                s
+            } catch (e: Throwable) {
+                runCatching { s.close() }
+                throw e
+            }
+        } else {
+            Socket().apply {
+                connect(InetSocketAddress(parsed.host, port), CONNECT_TIMEOUT_MS)
+                soTimeout = READ_TIMEOUT_MS
+            }
+        }
+        try {
+            val out = socket.getOutputStream()
+            // URL.file = path(+?query),即 HTTP 请求行里的 request-target;空则归一为 "/"
+            val path = parsed.file.ifEmpty { "/" }
+            val head = StringBuilder()
+            head.append(method.uppercase(Locale.ROOT)).append(' ').append(path).append(" HTTP/1.1\r\n")
+            head.append("Host: ").append(parsed.host)
+            if (port != 80 && port != 443) head.append(':').append(port)
+            head.append("\r\n")
+            head.append("Connection: close\r\n")
+            head.append("Accept-Encoding: identity\r\n")
+            val callerSetsUa = headers.keys.any { it.equals("User-Agent", ignoreCase = true) }
+            if (!callerSetsUa) head.append("User-Agent: ").append(USER_AGENT).append("\r\n")
+            headers.forEach { (name, value) -> head.append(name).append(": ").append(value).append("\r\n") }
+            head.append("\r\n")
+            out.write(head.toString().toByteArray(Charsets.ISO_8859_1))
+            out.flush()
+
+            val input = BufferedInputStream(socket.getInputStream(), 8192)
+            // 头部:逐字节读到 CRLFCRLF(ISO-8859-1 保字节;64KB 上限防异常服务器无限头耗内存)
+            val headBytes = ByteArrayOutputStream()
+            var window = 0L
+            while (true) {
+                val b = input.read()
+                if (b == -1) throw IOException("HTTP 响应在头部读取中断开")
+                headBytes.write(b)
+                if (headBytes.size() > 65_536) throw IOException("HTTP 响应头超过 64KB 上限")
+                window = ((window shl 8) and 0xFFFFFFFFL) or b.toLong()
+                if (window == 0x0D0A0D0AL) break
+            }
+            val lines = String(headBytes.toByteArray(), Charsets.ISO_8859_1).split("\r\n")
+            val code = lines.firstOrNull()
+                ?.split(' ', limit = 3)
+                ?.getOrNull(1)
+                ?.toIntOrNull()
+                ?: throw IOException("HTTP 状态行解析失败: ${lines.firstOrNull()}")
+            val headerMap = HashMap<String, MutableList<String>>()
+            for (i in 1 until lines.size) {
+                val line = lines[i]
+                val idx = line.indexOf(':')
+                if (idx <= 0) continue
+                headerMap.getOrPut(line.substring(0, idx).trim()) { mutableListOf() }
+                    .add(line.substring(idx + 1).trim())
+            }
+            fun headerValue(name: String): String? =
+                headerMap.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value?.firstOrNull()
+
+            val chunked = headerValue("Transfer-Encoding")?.contains("chunked", ignoreCase = true) == true
+            val contentLength = headerValue("Content-Length")?.toLongOrNull()
+            val body = ByteArrayOutputStream()
+            when {
+                chunked -> readChunked(input, body)
+                contentLength != null -> {
+                    var remaining = contentLength
+                    val buf = ByteArray(8192)
+                    while (remaining > 0) {
+                        val n = input.read(buf, 0, minOf(buf.size.toLong(), remaining).toInt())
+                        if (n == -1) break
+                        body.write(buf, 0, n)
+                        remaining -= n
+                    }
+                }
+                else -> input.copyTo(body) // 无框架:读到连接关闭
+            }
+            return HttpTransport.Response(code = code, body = body.toByteArray(), headers = headerMap)
+        } finally {
+            runCatching { socket.close() }
+        }
+    }
+
+    /** chunked 解码:16 进制块大小行 → 块数据 → 块尾 CRLF,循环至 0 块;0 块后 trailer 读到空行为止。 */
+    private fun readChunked(input: InputStream, out: ByteArrayOutputStream) {
+        while (true) {
+            val sizeLine = readLine(input) ?: throw IOException("chunked 响应在块大小行中断开")
+            val size = sizeLine.trim().substringBefore(';').toIntOrNull(16)
+                ?: throw IOException("chunked 块大小非法: $sizeLine")
+            if (size == 0) {
+                while (true) {
+                    val trailer = readLine(input) ?: break
+                    if (trailer.isEmpty()) break
+                }
+                return
+            }
+            var remaining = size
+            val buf = ByteArray(minOf(size, 8192))
+            while (remaining > 0) {
+                val n = input.read(buf, 0, minOf(buf.size, remaining))
+                if (n == -1) throw IOException("chunked 块体在读取中断开")
+                out.write(buf, 0, n)
+                remaining -= n
+            }
+            readLine(input) // 块尾 CRLF
+        }
+    }
+
+    /** 从流读一行(以 \n 结尾,剥离尾部 \r,ISO-8859-1);流尽且无内容返回 null。 */
+    private fun readLine(input: InputStream): String? {
+        val sb = StringBuilder()
+        while (true) {
+            val b = input.read()
+            if (b == -1) return if (sb.isEmpty()) null else sb.toString()
+            if (b == '\n'.code) {
+                if (sb.isNotEmpty() && sb[sb.length - 1] == '\r') sb.setLength(sb.length - 1)
+                return sb.toString()
+            }
+            sb.append(b.toChar())
+        }
+    }
+
     private companion object {
         const val CONNECT_TIMEOUT_MS = 10_000
         const val READ_TIMEOUT_MS = 10_000
         const val USER_AGENT = "M_PLAYER/0.1"
         val AUTO_FOLLOW_METHODS = setOf("GET", "HEAD")
+        /** OkHttp/JDK 白名单内的标准方法;之外的(PROPFIND 等)走 [rawExecute]。 */
+        val STANDARD_METHODS = setOf("OPTIONS", "GET", "HEAD", "POST", "PUT", "DELETE", "TRACE", "PATCH")
     }
 }
