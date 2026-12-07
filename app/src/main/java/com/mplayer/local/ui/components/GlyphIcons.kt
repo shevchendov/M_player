@@ -23,7 +23,7 @@ import kotlin.math.min
  * ⏸(U+23F8)即使追加 \uFE0E 文本变体选择符仍变橙色圆角方块,字符层面无法修复,
  * 与黑白极简风格冲突。故改用 Compose Canvas 直接画 Path:
  * 无图片/无 vector-xml 资源、零第三方依赖、直角硬边无底色,贴合等宽/线条美学。
- * 颜色统一跟随 [MplayerTheme.colors.ink],深浅色主题自动反转(浅色黑、深色白)。
+ * 颜色统一跟随 [MplayerTheme.colors.ink](当前固定白天模式,见 Theme.kt)。
  * ✓(U+2713,见 [CheckIcon])同属 emoji 呈现类码点,同一理由走矢量。
  *
  * size 传 [Dp.Unspecified](默认)时按调用方 modifier/父约束定尺寸;

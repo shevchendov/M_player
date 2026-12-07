@@ -4,6 +4,7 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -41,11 +42,18 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         // Android 15+(targetSdk 36)强制 edge-to-edge:显式启用统一各版本行为,
         // 状态栏/手势区露出纸色背景,内容经 safeDrawingPadding 落入安全区
-        // (真机反馈修复:顶栏搜索键压在状态栏下点不到、迷你条压在手势区难点)
-        enableEdgeToEdge()
+        // (真机反馈修复:顶栏搜索键压在状态栏下点不到、迷你条压在手势区难点)。
+        // 固定白天模式配套(评审 I3):状态栏+导航栏都显式深色图标+透明 scrim——
+        // 系统深色下 auto 样式给白图标,白底 app 上不可见;scrim 仅 API<35 生效,API 35+ 图标由 isDark flag 控制
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.light(
+                android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.light(
+                android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT),
+        )
         setContent {
             MplayerTheme {
-                // 终审 I2:Navigator 升级 ViewModel、Controller 进程级单例,旋转/深浅色切换后栈与状态不丢
+                // 终审 I2:Navigator 升级 ViewModel、Controller 进程级单例,旋转/uiMode 变更后栈与状态不丢
                 val navigator: Navigator = viewModel(initializer = { Navigator() })
                 val controller = ServiceLocator.playbackController(this)
                 LaunchedEffect(Unit) { controller.connect() }

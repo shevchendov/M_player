@@ -19,6 +19,7 @@ val LightMplayerColors = MplayerColors(
 )
 
 val DarkMplayerColors = MplayerColors(
+    // 预留:未来主题设置项(评审 M5);当前 app 固定白天模式(见 Theme.kt),勿当死代码误删。
     paper = Color(0xFF000000),
     ink = Color(0xFFEDEDED),
     inkDim = Color(0xFF7A7A7A),

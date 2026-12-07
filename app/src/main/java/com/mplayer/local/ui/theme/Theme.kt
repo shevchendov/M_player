@@ -1,8 +1,6 @@
 package com.mplayer.local.ui.theme
 
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -15,40 +13,27 @@ object MplayerTheme {
         @Composable get() = LocalMplayerColors.current
 }
 
-private fun monochromeScheme(colors: MplayerColors) =
-    if (colors === DarkMplayerColors) {
-        darkColorScheme(
-            primary = colors.ink,
-            onPrimary = colors.paper,
-            background = colors.paper,
-            onBackground = colors.ink,
-            surface = colors.paper,
-            onSurface = colors.ink,
-            surfaceVariant = colors.paper,
-            onSurfaceVariant = colors.inkDim,
-            outline = colors.ink,
-        )
-    } else {
-        lightColorScheme(
-            primary = colors.ink,
-            onPrimary = colors.paper,
-            background = colors.paper,
-            onBackground = colors.ink,
-            surface = colors.paper,
-            onSurface = colors.ink,
-            surfaceVariant = colors.paper,
-            onSurfaceVariant = colors.inkDim,
-            outline = colors.ink,
-        )
-    }
-
+/**
+ * 固定白天模式(用户决策 2026-12-07:夜晚模式观感不佳):
+ * 恒用 [LightMplayerColors] 白底黑字,不再跟随系统深浅色。
+ * 配套:values-night/ 资源目录已删除(防系统深色下启动闪黑)、
+ * enableEdgeToEdge 显式 SystemBarStyle.light(防系统深色下状态栏白图标不可见)。
+ */
 @Composable
 fun MplayerTheme(content: @Composable () -> Unit) {
-    val dark = isSystemInDarkTheme()
-    val colors = if (dark) DarkMplayerColors else LightMplayerColors
-    CompositionLocalProvider(LocalMplayerColors provides colors) {
+    CompositionLocalProvider(LocalMplayerColors provides LightMplayerColors) {
         MaterialTheme(
-            colorScheme = monochromeScheme(colors),
+            colorScheme = lightColorScheme(
+                primary = LightMplayerColors.ink,
+                onPrimary = LightMplayerColors.paper,
+                background = LightMplayerColors.paper,
+                onBackground = LightMplayerColors.ink,
+                surface = LightMplayerColors.paper,
+                onSurface = LightMplayerColors.ink,
+                surfaceVariant = LightMplayerColors.paper,
+                onSurfaceVariant = LightMplayerColors.inkDim,
+                outline = LightMplayerColors.ink,
+            ),
             content = content,
         )
     }
