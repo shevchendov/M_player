@@ -90,6 +90,32 @@ fun currentTrackIndexIn(tracks: List<TrackEntity>, state: PlaybackUiState): Int 
 /** 越界钳制纯函数:move/remove 守卫复用(越界 no-op 不抛)。 */
 fun validIndex(index: Int, count: Int): Boolean = index in 0 until count
 
+/** 播放模式三档(UI 消费);与 Media3 两正交开关的映射见 playModeFrom/toPlayerParams。 */
+enum class PlayMode {
+    SEQUENCE, SHUFFLE, REPEAT_ONE;
+
+    /** 下一档:顺序→随机→单曲循环→顺序。 */
+    fun next(): PlayMode = when (this) {
+        SEQUENCE -> SHUFFLE
+        SHUFFLE -> REPEAT_ONE
+        REPEAT_ONE -> SEQUENCE
+    }
+}
+
+/** 由 player 两开关合成 UI 档位(全函数):ONE 无视 shuffle;shuffle 开 → SHUFFLE(含 ALL+shuffle);余 → SEQUENCE。 */
+fun playModeFrom(repeatMode: Int, shuffleOn: Boolean): PlayMode = when {
+    repeatMode == Player.REPEAT_MODE_ONE -> PlayMode.REPEAT_ONE
+    shuffleOn -> PlayMode.SHUFFLE
+    else -> PlayMode.SEQUENCE
+}
+
+/** 档位写回 player 的完整参数对(repeatMode to shuffleOn):切档时两开关恒双写,防残留。 */
+fun PlayMode.toPlayerParams(): Pair<Int, Boolean> = when (this) {
+    PlayMode.SEQUENCE -> Player.REPEAT_MODE_OFF to false
+    PlayMode.SHUFFLE -> Player.REPEAT_MODE_OFF to true
+    PlayMode.REPEAT_ONE -> Player.REPEAT_MODE_ONE to false
+}
+
 /** 队列操作抽象(QueueViewModel 依赖;PlaybackController 实现,主线程访问)。 */
 interface QueueOps {
     val queueItems: StateFlow<List<QueueItemUi>>
