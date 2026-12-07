@@ -17,6 +17,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mplayer.local.data.db.TrackEntity
+import com.mplayer.local.playback.PlaybackUiState
+import com.mplayer.local.playback.isCurrentTrack
 import com.mplayer.local.ui.components.BottomListPadding
 import com.mplayer.local.ui.components.TapText
 import com.mplayer.local.ui.components.TrackRow
@@ -36,6 +38,7 @@ fun PlaylistDetailScreen(
     playlistName: String,
     onBack: () -> Unit,
     onPlayTrack: (List<TrackEntity>, Int) -> Unit,
+    playback: PlaybackUiState = PlaybackUiState(),
 ) {
     val entries by model.entriesWithTracks(playlistId).collectAsStateWithLifecycle(initialValue = emptyList())
     val scope = rememberCoroutineScope()
@@ -92,6 +95,8 @@ fun PlaylistDetailScreen(
                         i,
                         track,
                         onClick = { onPlayTrack(tracks, i) },
+                        isCurrent = playback.isCurrentTrack(track.sourceUri),
+                        currentPaused = !playback.isPlaying,
                         trailing = {
                             TapText(
                                 text = "[移出]",

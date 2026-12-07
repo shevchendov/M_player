@@ -127,6 +127,7 @@ class MainActivity : ComponentActivity() {
                             onOpenSettings = { navigator.open(Route.Settings) },
                             // 在线曲目入队播放(M3 Task 8):零网络,直链播放期再解析
                             onPlaySource = { tracks, index -> controller.playSourceTracks(tracks, index) },
+                            playback = playback,
                         )
 
                         Route.NowPlaying -> NowPlayingScreen(
@@ -157,6 +158,7 @@ class MainActivity : ComponentActivity() {
                                 ?.name ?: "歌单",
                             onBack = { navigator.back() },
                             onPlayTrack = { tracks, index -> controller.playTracks(tracks, index) },
+                            playback = playback,
                         )
                     }
 

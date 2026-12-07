@@ -50,6 +50,8 @@ import com.mplayer.local.data.scanner.LibraryRepository
 import com.mplayer.local.data.scanner.SongDeleter
 import com.mplayer.local.data.scanner.SongDeleteOutcome
 import com.mplayer.local.data.source.SourceTrack
+import com.mplayer.local.playback.PlaybackUiState
+import com.mplayer.local.playback.isCurrentTrack
 import com.mplayer.local.ui.components.BottomListPadding
 import com.mplayer.local.ui.components.TapText
 import com.mplayer.local.ui.components.MplayerTextField
@@ -121,6 +123,7 @@ fun LibraryScreen(
     playlistsModel: PlaylistsViewModel? = null,
     onOpenSettings: () -> Unit = {},
     onPlaySource: (List<SourceTrack>, Int) -> Unit = { _, _ -> },
+    playback: PlaybackUiState = PlaybackUiState(),
 ) {
     val context = LocalContext.current
     val model: LibraryViewModel = viewModel(initializer = {
@@ -232,6 +235,7 @@ fun LibraryScreen(
                     state = state,
                     onPlayTrack = onPlayTrack,
                     onSongFileDeleted = model::onSongFileDeleted,
+                    playback = playback,
                 )
             } else {
             // Tab 行(下划线式选中态,设计 §6);横向可滚动防窄屏/大字体溢出(终审 M9)
@@ -295,6 +299,7 @@ fun LibraryScreen(
                                             onBack = { model.closeGroup() },
                                             onPlayTrack = onPlayTrack,
                                             onSongFileDeleted = model::onSongFileDeleted,
+                                            playback = playback,
                                         )
                                     } else {
                                         // 一级页:分组列表
@@ -334,6 +339,7 @@ fun LibraryScreen(
                                             tracks = tracks,
                                             onPlayTrack = onPlayTrack,
                                             onSongFileDeleted = model::onSongFileDeleted,
+                                            playback = playback,
                                         )
                                     }
                                 }
@@ -377,6 +383,7 @@ private fun LibrarySongList(
     tracks: List<TrackEntity>,
     onPlayTrack: (List<TrackEntity>, Int) -> Unit,
     onSongFileDeleted: (Long) -> Unit,
+    playback: PlaybackUiState,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -478,6 +485,8 @@ private fun LibrarySongList(
                     onLongClick = { revealedKey = rowKey },
                     revealed = revealedKey == rowKey,
                     onDelete = { deleteTrack(track) },
+                    isCurrent = playback.isCurrentTrack(track.sourceUri),
+                    currentPaused = !playback.isPlaying,
                 )
                 HorizontalRule()
             }
@@ -493,6 +502,7 @@ private fun GroupTrackListPane(
     onBack: () -> Unit,
     onPlayTrack: (List<TrackEntity>, Int) -> Unit,
     onSongFileDeleted: (Long) -> Unit,
+    playback: PlaybackUiState,
 ) {
     val c = MplayerTheme.colors
     if (tracks.isEmpty()) {
@@ -513,7 +523,7 @@ private fun GroupTrackListPane(
             Text(text = groupName, style = MplayerType.screenTitle, color = c.ink)
         }
         HorizontalRule()
-        LibrarySongList(tracks, onPlayTrack, onSongFileDeleted)
+        LibrarySongList(tracks, onPlayTrack, onSongFileDeleted, playback)
     }
 }
 
@@ -525,6 +535,7 @@ private fun SearchPane(
     state: LibraryUiState,
     onPlayTrack: (List<TrackEntity>, Int) -> Unit,
     onSongFileDeleted: (Long) -> Unit,
+    playback: PlaybackUiState,
 ) {
     val c = MplayerTheme.colors
     var query by remember { mutableStateOf("") }
@@ -557,7 +568,7 @@ private fun SearchPane(
         if (tracks.isEmpty()) {
             PaneMessage("无匹配结果")
         } else {
-            LibrarySongList(tracks, onPlayTrack, onSongFileDeleted)
+            LibrarySongList(tracks, onPlayTrack, onSongFileDeleted, playback)
         }
     }
 }
