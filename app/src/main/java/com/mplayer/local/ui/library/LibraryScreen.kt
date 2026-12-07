@@ -51,6 +51,7 @@ import com.mplayer.local.data.scanner.SongDeleter
 import com.mplayer.local.data.scanner.SongDeleteOutcome
 import com.mplayer.local.data.source.SourceTrack
 import com.mplayer.local.playback.PlaybackUiState
+import com.mplayer.local.playback.currentTrackIndexIn
 import com.mplayer.local.playback.isCurrentTrack
 import com.mplayer.local.ui.components.BottomListPadding
 import com.mplayer.local.ui.components.TapText
@@ -340,6 +341,7 @@ fun LibraryScreen(
                                             onPlayTrack = onPlayTrack,
                                             onSongFileDeleted = model::onSongFileDeleted,
                                             playback = playback,
+                                            locatePlaying = true,
                                         )
                                     }
                                 }
@@ -384,10 +386,22 @@ private fun LibrarySongList(
     onPlayTrack: (List<TrackEntity>, Int) -> Unit,
     onSongFileDeleted: (Long) -> Unit,
     playback: PlaybackUiState,
+    locatePlaying: Boolean = false,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
+    // 返回乐库/二级页时定位到正在播放的行(进入组合后首次命中即定位;切歌不跟随,见 spec)
+    // key 含 playback.currentUri:冷启动快照恢复的 currentUri 晚于乐库 Ready 到达,靠重触发补定位
+    var located by remember { mutableStateOf(false) }
+    LaunchedEffect(locatePlaying, playback.currentUri) {
+        if (!locatePlaying || located) return@LaunchedEffect
+        val i = currentTrackIndexIn(tracks, playback)
+        if (i >= 0) {
+            listState.scrollToItem(i)
+            located = true
+        }
+    }
     var revealedKey by remember { mutableStateOf<String?>(null) }
     // M3:系统确认窗在途的 DB 行 id,经 rememberSaveable 存活 —— 旋转/进程重建后结果
     // 回调才到达,若不持久则文件已删而 DB 行未清(DOWNLOADED 幽灵行)。只存行 id:
@@ -523,7 +537,7 @@ private fun GroupTrackListPane(
             Text(text = groupName, style = MplayerType.screenTitle, color = c.ink)
         }
         HorizontalRule()
-        LibrarySongList(tracks, onPlayTrack, onSongFileDeleted, playback)
+        LibrarySongList(tracks, onPlayTrack, onSongFileDeleted, playback, locatePlaying = true)
     }
 }
 

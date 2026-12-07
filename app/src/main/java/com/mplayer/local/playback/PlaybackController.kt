@@ -83,6 +83,10 @@ fun queueDisplayTitle(title: String?, uri: String?): String {
 fun PlaybackUiState.isCurrentTrack(sourceUri: String?): Boolean =
     !currentUri.isNullOrBlank() && currentUri == sourceUri
 
+/** 当前播放曲在曲目列表中的下标(返回列表定位用);不在列表返回 -1。 */
+fun currentTrackIndexIn(tracks: List<TrackEntity>, state: PlaybackUiState): Int =
+    tracks.indexOfFirst { state.isCurrentTrack(it.sourceUri) }
+
 /** 越界钳制纯函数:move/remove 守卫复用(越界 no-op 不抛)。 */
 fun validIndex(index: Int, count: Int): Boolean = index in 0 until count
 
