@@ -13,6 +13,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
@@ -34,6 +35,9 @@ fun TapText(
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
     indication: Indication? = LocalIndication.current,
+    // R12(歌单筛选 2026-12-07):长名单行省略用;null = 既有单行无截断语义不变
+    maxLines: Int? = null,
+    overflow: TextOverflow? = null,
 ) {
     Box(
         modifier = modifier
@@ -50,6 +54,8 @@ fun TapText(
             text = text,
             style = style,
             color = if (enabled) color else color.copy(alpha = 0.38f),
+            maxLines = maxLines ?: Int.MAX_VALUE,
+            overflow = overflow ?: TextOverflow.Clip,
         )
     }
 }

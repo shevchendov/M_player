@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -37,6 +38,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -47,6 +49,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.mplayer.local.ServiceLocator
 import com.mplayer.local.data.db.GroupBy
 import com.mplayer.local.data.db.TrackEntity
+import com.mplayer.local.data.db.PlaylistWithCount
 import com.mplayer.local.data.scanner.LibraryRepository
 import com.mplayer.local.data.scanner.SongDeleter
 import com.mplayer.local.data.scanner.SongDeleteOutcome
@@ -62,11 +65,13 @@ import com.mplayer.local.ui.components.MplayerTextField
 import com.mplayer.local.ui.components.TrackRow
 import com.mplayer.local.ui.online.OnlinePane
 import com.mplayer.local.ui.online.OnlineViewModel
+import com.mplayer.local.ui.playlist.PlaylistPickerSheet
 import com.mplayer.local.ui.playlist.PlaylistsScreen
 import com.mplayer.local.ui.playlist.PlaylistsViewModel
 import com.mplayer.local.ui.theme.HorizontalRule
 import com.mplayer.local.ui.theme.MplayerTheme
 import com.mplayer.local.ui.theme.MplayerType
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -102,7 +107,7 @@ private fun hasNotificationPermission(context: android.content.Context): Boolean
 /** 顶栏 Tab(M2 全部启用;M3 Task 8「在线」接线启用)。 */
 private data class LibraryTab(val label: String, val mode: Mode?, val enabled: Boolean)
 
-/** 「列表」Tab 下标(TABS 中的固定位置;渲染 PlaylistsPane)。 */
+/** 「歌单」Tab 下标(TABS 中的固定位置;渲染 PlaylistsPane)。 */
 private const val TAB_PLAYLISTS = 4
 
 /** 「在线」Tab 下标(TABS 中的固定位置;渲染 OnlinePane)。 */
@@ -113,7 +118,7 @@ private val TABS = listOf(
     LibraryTab("歌手", Mode.Grouped(GroupBy.ARTIST), true),
     LibraryTab("专辑", Mode.Grouped(GroupBy.ALBUM), true),
     LibraryTab("文件夹", Mode.Grouped(GroupBy.FOLDER), true),
-    LibraryTab("列表", null, true),
+    LibraryTab("歌单", null, true), // 2026-12-07:「列表」改名「歌单」
     LibraryTab("在线", null, true),
 )
 
@@ -163,6 +168,31 @@ fun LibraryScreen(
     val state by model.state.collectAsStateWithLifecycle()
     val mode by model.mode.collectAsStateWithLifecycle()
     val nav by model.nav.collectAsStateWithLifecycle()
+
+    // ---- 乐库歌单筛选(2026-12-07) ----
+    // playlistsModel 未接线(预览/测试)时以空流兜底;null=Room 尚未发射(哨兵,D5 防旋转首帧误清)
+    val playlists2State by (playlistsModel?.playlistsWithCount ?: emptyFlow<List<PlaylistWithCount>>())
+        .collectAsStateWithLifecycle(initialValue = null)
+    val playlists2 = playlists2State ?: emptyList()
+    // D5:筛选中的歌单被删 → 自动清除(R4;判定须在 playlists 流发射后——null(未发射)不清,
+    // 否则旋转重建首帧 playlists 尚未回放即误判「歌单已删」清掉筛选,违反 R3)
+    LaunchedEffect(playlists2State, nav.filterPlaylistId) {
+        val fid = nav.filterPlaylistId
+        val loaded = playlists2State
+        if (fid != null && loaded != null && loaded.none { it.playlist.id == fid }) {
+            model.clearPlaylistFilter()
+        }
+    }
+    var showFilterSheet by remember { mutableStateOf(false) } // 弹层瞬态,旋转关层对齐单曲先例(M2 备注)
+    // 搜索态筛选过滤集(R2/D3):与 Flat 分支同款 if/else 稳定结构(禁 ?.let 内条件 collectAsState);
+    // null=未挂筛选或 Room 未发射 → 不过滤(未发射帧显全量,下一帧校正,防闪空)
+    val searchFid = nav.filterPlaylistId
+    val searchFilterIds = if (searchFid != null && playlistsModel != null) {
+        playlistsModel.trackIdsIn(searchFid)
+            .collectAsStateWithLifecycle(initialValue = null).value
+    } else {
+        null
+    }
 
     val audio = remember { audioPermissions() }
     val audioLauncher = rememberLauncherForActivityResult(
@@ -250,6 +280,22 @@ fun LibraryScreen(
                     miniBarVisible = miniBarVisible,
                     batchWriting = batchWriting,
                     onBatchAddToPlaylist = onBatchAddToPlaylist,
+                    // C1:搜索态筛选已挂 → 头行指示键,防隐形过滤陷阱(R8 修正)
+                    filterHeader = nav.filterPlaylistId?.let { fid ->
+                        {
+                            val pm = playlistsModel
+                            if (playlists2.isNotEmpty() && pm != null) {
+                                FilterActiveKey(
+                                    filterId = fid,
+                                    playlists = playlists2,
+                                    onOpenSheet = { showFilterSheet = true },
+                                    onClear = { model.clearPlaylistFilter() },
+                                )
+                            }
+                        }
+                    },
+                    // R2/D3:搜索 ∩ 歌单(null = 未挂筛选或未发射 → 不过滤)
+                    filterTrackIds = searchFilterIds,
                 )
             } else {
             // Tab 行(下划线式选中态,设计 §6);横向可滚动防窄屏/大字体溢出(终审 M9)
@@ -348,13 +394,29 @@ fun LibraryScreen(
                                 }
 
                                 else -> {
-                                    // 平铺乐库
-                                    if (tracks.isEmpty()) {
-                                        PaneMessage("暂无曲目")
+                                    // 平铺乐库(含歌单筛选,2026-12-07)
+                                    val filterId = nav.filterPlaylistId
+                                    val pm = playlistsModel
+                                    // R2:筛选与乐库流在显示层取交集;R1:播放入队传过滤后 displayTracks(Review Focus 5)
+                                    // if/else 两分支结构稳定(禁 filterId?.let{} 内条件调用 collectAsState——组合规则脆弱写法)
+                                    // null=Room 未发射(哨兵):未发射帧不过滤,防首帧闪「歌单为空」(Review Focus 2 兜底)
+                                    val filterIdsState = if (filterId != null && pm != null) {
+                                        pm.trackIdsIn(filterId)
+                                            .collectAsStateWithLifecycle(initialValue = null).value
+                                    } else {
+                                        null
+                                    }
+                                    val displayTracks = when {
+                                        filterId == null || filterIdsState == null -> tracks
+                                        else -> tracks.filter { it.id in filterIdsState }
+                                    }
+                                    if (displayTracks.isEmpty()) {
+                                        // R6:空态按筛选态分流文案
+                                        PaneMessage(if (filterId != null) "歌单为空" else "暂无曲目")
                                     } else {
                                         // 底部留白:迷你播放条悬浮时不遮挡最后曲目(I8),移入 LibrarySongList
                                         LibrarySongList(
-                                            tracks = tracks,
+                                            tracks = displayTracks,
                                             onPlayTrack = onPlayTrack,
                                             onSongFileDeleted = model::onSongFileDeleted,
                                             playback = playback,
@@ -363,6 +425,28 @@ fun LibraryScreen(
                                             miniBarVisible = miniBarVisible,
                                             batchWriting = batchWriting,
                                             onBatchAddToPlaylist = onBatchAddToPlaylist,
+                                            // R9:筛选变更(清除/换歌单)连带退选区(Step 3 resetKey 语义)
+                                            resetKey = filterId,
+                                            headerLeft = {
+                                                // R8:无歌单隐藏(R5);playlistsModel 未接线时不显示
+                                                if (playlists2.isNotEmpty() && pm != null) {
+                                                    if (filterId == null) {
+                                                        TapText(
+                                                            text = "[按歌单筛选]",
+                                                            style = MplayerType.sectionTab,
+                                                            color = c.ink,
+                                                            onClick = { showFilterSheet = true },
+                                                        )
+                                                    } else {
+                                                        FilterActiveKey(
+                                                            filterId = filterId,
+                                                            playlists = playlists2,
+                                                            onOpenSheet = { showFilterSheet = true },
+                                                            onClear = { model.clearPlaylistFilter() },
+                                                        )
+                                                    }
+                                                }
+                                            },
                                         )
                                     }
                                 }
@@ -375,6 +459,50 @@ fun LibraryScreen(
     }
 
     // 底部留白由各列表 contentPadding 提供(I8),迷你条在 MainActivity 根布局悬浮
+
+    // 筛选选择弹层(2026-12-07):乐库 Tab 内部托管(无跨 Screen 消费者,不上抛 MainActivity)
+    if (showFilterSheet) {
+        PlaylistPickerSheet(
+            playlists = playlists2,
+            selectedId = nav.filterPlaylistId,
+            onPick = { pl ->
+                model.filterByPlaylist(pl.playlist.id)
+                showFilterSheet = false
+            },
+            onDismiss = { showFilterSheet = false },
+        )
+    }
+}
+
+/** 筛选态头行键(乐库筛选 2026-12-07,R12):`[歌单名]`(重开弹层换歌单) + `[×]`(清除筛选);
+ *  名字实时取自 playlists 流(R4:改歌单名键文案跟随);Row 收缩约束防长名推挤右侧 [选择]。 */
+@Composable
+private fun RowScope.FilterActiveKey(
+    filterId: Long,
+    playlists: List<PlaylistWithCount>,
+    onOpenSheet: () -> Unit,
+    onClear: () -> Unit,
+) {
+    val c = MplayerTheme.colors
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier.weight(1f, fill = false),
+    ) {
+        TapText(
+            text = "[${playlists.firstOrNull { it.playlist.id == filterId }?.playlist?.name ?: ""}]",
+            style = MplayerType.sectionTab,
+            color = c.ink,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis, // R12
+            onClick = onOpenSheet,
+        )
+        TapText(
+            text = "[×]",
+            style = MplayerType.sectionTab,
+            color = c.inkDim,
+            onClick = onClear,
+        )
+    }
 }
 
 /**
@@ -416,6 +544,8 @@ private fun LibrarySongList(
     // D5:搜索页传 query,词变更即清空勾选并退选区(其余调用点默认 null)
     resetKey: Any? = null,
     onBatchAddToPlaylist: ((trackIds: List<Long>, onFinished: (Int, Int) -> Unit) -> Unit)? = null,
+    // 头行左侧槽位(乐库筛选 2026-12-07):乐库 Flat 传筛选键,搜索态传指示键(C1),分组二级不传(R8)
+    headerLeft: (@Composable RowScope.() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -448,8 +578,9 @@ private fun LibrarySongList(
     LaunchedEffect(tracks) {
         if (selectMode) selectedIds = selectedIds intersect tracks.map { it.id }.toSet()
     }
-    // D5 搜索词变更重置(resetKey=query;其余调用点 null 首跑 no-op)
-    LaunchedEffect(resetKey) { if (resetKey != null) exitSelection() }
+    // D5:resetKey 变化即退选区(无条件)——搜索页首组合时选区必然为空(组合即销毁重建),无条件退 no-op 等价;
+    // 乐库 Flat 借此实现「筛选变更(清除/换歌单)连带退选区」(R9,筛选 resetKey=filterPlaylistId)
+    LaunchedEffect(resetKey) { exitSelection() }
 
     // D4:返回键=退选区不退页面;组合顺序晚于 LibraryScreen:190 与 MainActivity:74 → 优先级最高
     BackHandler(enabled = selectMode) { exitSelection() }
@@ -537,28 +668,35 @@ private fun LibrarySongList(
     ) {
         Column(Modifier.fillMaxSize()) {
             // 头行固定于 LazyColumn 之外(技术评审 I4:作 item[0] 会使 scrollToItem 定位 +1 错位,禁止)
-            if (onBatchAddToPlaylist != null) {
+            if (onBatchAddToPlaylist != null || headerLeft != null) {
                 Row(
                     Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 16.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
+                    // R11:选区态隐藏筛选键(内聚组件,调用方零感知;S1 先例同款思路)
+                    if (!selectMode) {
+                        // 扩展函数类型 invoke 须显式传 RowScope receiver
+                        headerLeft?.invoke(this)
+                    }
                     Spacer(Modifier.weight(1f))
-                    TapText(
-                        text = if (selectMode) "[全选]" else "[选择]",
-                        style = MplayerType.sectionTab,
-                        color = c.ink,
-                        onClick = {
-                            if (!selectMode) {
-                                enterSelection()
-                            } else if (selectedIds.size == tracks.size) {
-                                selectedIds = emptySet() // D6:全选再点=清空
-                            } else {
-                                selectedIds = tracks.map { it.id }.toSet()
-                            }
-                        },
-                    )
+                    if (onBatchAddToPlaylist != null) {
+                        TapText(
+                            text = if (selectMode) "[全选]" else "[选择]",
+                            style = MplayerType.sectionTab,
+                            color = c.ink,
+                            onClick = {
+                                if (!selectMode) {
+                                    enterSelection()
+                                } else if (selectedIds.size == tracks.size) {
+                                    selectedIds = emptySet() // D6:全选再点=清空
+                                } else {
+                                    selectedIds = tracks.map { it.id }.toSet()
+                                }
+                            },
+                        )
+                    }
                 }
             }
             LazyColumn(
@@ -676,6 +814,10 @@ private fun SearchPane(
     miniBarVisible: Boolean = false,
     batchWriting: Boolean = false,
     onBatchAddToPlaylist: ((trackIds: List<Long>, onFinished: (Int, Int) -> Unit) -> Unit)? = null,
+    // C1(乐库筛选 2026-12-07):搜索态筛选已挂时的头行指示键(null=不显示)
+    filterHeader: (@Composable RowScope.() -> Unit)? = null,
+    // R2/D3(乐库筛选 2026-12-07):搜索 ∩ 歌单——筛选挂时搜索结果按曲目 id 集过滤(null=未挂筛选)
+    filterTrackIds: Set<Long>? = null,
 ) {
     val c = MplayerTheme.colors
     var query by remember { mutableStateOf("") }
@@ -704,11 +846,13 @@ private fun SearchPane(
         }
         HorizontalRule()
 
-        val tracks = (state as? LibraryUiState.Ready)?.tracks ?: emptyList()
+        val all = (state as? LibraryUiState.Ready)?.tracks ?: emptyList()
+        // R2/D3:筛选挂时搜索结果取交集(∩ 歌单曲目集);空结果仍走「无匹配结果」(搜索词或筛选所致,语义不变)
+        val tracks = filterTrackIds?.let { ids -> all.filter { it.id in ids } } ?: all
         if (tracks.isEmpty()) {
             PaneMessage("无匹配结果")
         } else {
-            LibrarySongList(tracks, onPlayTrack, onSongFileDeleted, playback, onAddToPlaylist = onAddToPlaylist, miniBarVisible = miniBarVisible, batchWriting = batchWriting, resetKey = query, onBatchAddToPlaylist = onBatchAddToPlaylist)
+            LibrarySongList(tracks, onPlayTrack, onSongFileDeleted, playback, onAddToPlaylist = onAddToPlaylist, miniBarVisible = miniBarVisible, batchWriting = batchWriting, resetKey = query, onBatchAddToPlaylist = onBatchAddToPlaylist, headerLeft = filterHeader)
         }
     }
 }

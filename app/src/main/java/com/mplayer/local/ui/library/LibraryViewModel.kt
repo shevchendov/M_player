@@ -34,6 +34,7 @@ data class LibraryUiNav(
     val selectedTab: Int = 0,
     val showSearch: Boolean = false,
     val selectedGroup: String? = null,
+    val filterPlaylistId: Long? = null, // 乐库歌单筛选(2026-12-07,R3:浏览态随 VM 存活,与选区相反)
 ) {
     val subLevelActive: Boolean get() = showSearch || selectedGroup != null
 }
@@ -138,6 +139,17 @@ class LibraryViewModel(
 
     fun closeGroup() {
         _nav.value = _nav.value.copy(selectedGroup = null)
+    }
+
+    // ---- 乐库歌单筛选(2026-12-07) ----
+    // copy() 天然保留 filterPlaylistId → R3:切 Tab/进出搜索/旋转筛选不丢(浏览态)
+
+    fun filterByPlaylist(id: Long) {
+        _nav.value = _nav.value.copy(filterPlaylistId = id)
+    }
+
+    fun clearPlaylistFilter() {
+        _nav.value = _nav.value.copy(filterPlaylistId = null)
     }
 
     /** 系统返回键:子级页先退回上级(不退出应用)。 */
