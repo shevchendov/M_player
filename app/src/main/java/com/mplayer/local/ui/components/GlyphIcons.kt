@@ -200,3 +200,102 @@ fun CheckIcon(
         drawPath(check, color, style = stroke)
     }
 }
+
+/** 顺序播放键:右指直线箭头(横杆 + V 头),线条描边风格,播放模式四档之一。 */
+@Composable
+fun SequenceIcon(
+    modifier: Modifier = Modifier,
+    color: Color = MplayerTheme.colors.ink,
+    size: Dp = Dp.Unspecified,
+) {
+    GlyphCanvas(color, size, modifier) { w, h ->
+        val stroke = Stroke(
+            width = min(w, h) * 0.12f,
+            cap = StrokeCap.Butt,
+            join = StrokeJoin.Miter,
+        )
+        // 横杆
+        drawLine(
+            color,
+            start = Offset(w * 0.10f, h * 0.50f),
+            end = Offset(w * 0.72f, h * 0.50f),
+            strokeWidth = stroke.width,
+            cap = StrokeCap.Butt,
+        )
+        // V 头(顶点伸出杆外,指向右)
+        val head = Path().apply {
+            moveTo(w * 0.48f, h * 0.24f)
+            lineTo(w * 0.86f, h * 0.50f)
+            lineTo(w * 0.48f, h * 0.76f)
+        }
+        drawPath(head, color, style = stroke)
+    }
+}
+
+/** 随机播放键:两条对角交叉线 + 右端双箭头头,线条描边风格,播放模式四档之一。 */
+@Composable
+fun ShuffleIcon(
+    modifier: Modifier = Modifier,
+    color: Color = MplayerTheme.colors.ink,
+    size: Dp = Dp.Unspecified,
+) {
+    GlyphCanvas(color, size, modifier) { w, h ->
+        val stroke = Stroke(
+            width = min(w, h) * 0.12f,
+            cap = StrokeCap.Butt,
+            join = StrokeJoin.Miter,
+        )
+        // 两条对角交叉线
+        drawLine(color, Offset(w * 0.08f, h * 0.24f), Offset(w * 0.92f, h * 0.76f), stroke.width, StrokeCap.Butt)
+        drawLine(color, Offset(w * 0.08f, h * 0.76f), Offset(w * 0.92f, h * 0.24f), stroke.width, StrokeCap.Butt)
+        // 右下末端 V 头(指向右下)
+        val headDown = Path().apply {
+            moveTo(w * 0.72f, h * 0.60f)
+            lineTo(w * 0.92f, h * 0.76f)
+            lineTo(w * 0.72f, h * 0.92f)
+        }
+        drawPath(headDown, color, style = stroke)
+        // 右上末端 V 头(指向右上)
+        val headUp = Path().apply {
+            moveTo(w * 0.72f, h * 0.08f)
+            lineTo(w * 0.92f, h * 0.24f)
+            lineTo(w * 0.72f, h * 0.40f)
+        }
+        drawPath(headUp, color, style = stroke)
+    }
+}
+
+/** 单曲循环键:圆弧(留缺口示循环方向)+ 箭头头 + 中央数字 1(实心细竖条),播放模式四档之一。 */
+@Composable
+fun RepeatOneIcon(
+    modifier: Modifier = Modifier,
+    color: Color = MplayerTheme.colors.ink,
+    size: Dp = Dp.Unspecified,
+) {
+    GlyphCanvas(color, size, modifier) { w, h ->
+        val stroke = Stroke(
+            width = min(w, h) * 0.12f,
+            cap = StrokeCap.Butt,
+            join = StrokeJoin.Miter,
+        )
+        // 圆弧:12 点起顺时针 300°,缺口在左上
+        drawArc(
+            color,
+            startAngle = -90f,
+            sweepAngle = 300f,
+            useCenter = false,
+            topLeft = Offset(w * 0.14f, h * 0.14f),
+            size = Size(w * 0.72f, h * 0.72f),
+            style = stroke,
+        )
+        // 缺口处箭头头(指向右=顺时针行进方向)
+        val head = Path().apply {
+            moveTo(w * 0.38f, h * 0.06f)
+            lineTo(w * 0.52f, h * 0.14f)
+            lineTo(w * 0.38f, h * 0.26f)
+        }
+        drawPath(head, color, style = stroke)
+        // 中央数字 1(实心细竖条,直角硬边风格)
+        drawRect(color, topLeft = Offset(w * 0.47f, h * 0.34f), size = Size(w * 0.06f, h * 0.30f))
+    }
+}

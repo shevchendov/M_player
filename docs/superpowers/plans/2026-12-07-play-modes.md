@@ -185,7 +185,7 @@ fun cyclePlayMode() {
 - [ ] **Step 4: 编译 + 全量单测**
 
 Run: `.\gradlew.bat :app:compileDebugKotlin :app:testDebugUnitTest`
-Expected: BUILD SUCCESSFUL（全量含 PlayModeTest 9 + 既有 11）。
+Expected: BUILD SUCCESSFUL（PlayModeTest 8 通过，全量单测绿）。
 
 - [ ] **Step 5: Commit**（先向用户确认清单）
 
@@ -237,7 +237,7 @@ Box(Modifier.fillMaxWidth().padding(top = 16.dp)) {
 }
 ```
 
-需 import `PlayMode`（`com.mplayer.local.playback.PlayMode`）；`Alignment`/`Box` 若未 import 则补。图标 24dp（次要键略小于传输键 28dp），颜色按 spec 决策 3（顺序弱化灰、其余实色）。
+需 import `PlayMode`（`com.mplayer.local.playback.PlayMode`）；`Alignment`/`Box` 若未 import 则补。图标 24dp（次要键略小于传输键 28dp），颜色按 spec 决策 3（顺序弱化灰、其余实色）。模式键若真机观感贴边，给模式键 modifier 追加 `padding(start = 8.dp)`（评审 Minor 3，验收 1 兜底）。
 
 - [ ] **Step 3: 编译**
 

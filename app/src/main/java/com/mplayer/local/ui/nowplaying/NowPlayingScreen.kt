@@ -29,11 +29,15 @@ import com.mplayer.local.lyrics.LyricsResolver
 import com.mplayer.local.data.source.OnlineTrackId
 import com.mplayer.local.playback.PlaybackController
 import com.mplayer.local.playback.PlaybackUiState
+import com.mplayer.local.playback.PlayMode
 import com.mplayer.local.ui.components.MinTouchSize
 import com.mplayer.local.ui.components.NextIcon
 import com.mplayer.local.ui.components.PauseIcon
 import com.mplayer.local.ui.components.PlayIcon
 import com.mplayer.local.ui.components.PrevIcon
+import com.mplayer.local.ui.components.RepeatOneIcon
+import com.mplayer.local.ui.components.SequenceIcon
+import com.mplayer.local.ui.components.ShuffleIcon
 import com.mplayer.local.ui.components.TapText
 import com.mplayer.local.ui.components.formatTime
 import com.mplayer.local.ui.components.progressFraction
@@ -192,27 +196,39 @@ fun NowPlayingScreen(
             }
 
             // 控制:纯矢量图形按钮(⏮ ⏸ ▶ ⏭ 字形会被系统 emoji 字体劫持成彩色,
-            // 见 GlyphIcons.kt;48dp 热区 + 16dp 间距,图标 28dp 居中,视觉间隙 ≥ 8dp 规范)
-            Row(
-                Modifier.fillMaxWidth().padding(top = 16.dp),
-                horizontalArrangement = Arrangement.Center,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
+            // 见 GlyphIcons.kt;48dp 热区 + 16dp 间距,图标 28dp 居中,视觉间隙 ≥ 8dp 规范)。
+            // 模式键最左走 Box 叠层:传输三键保持屏幕绝对居中(评审 I3,直接加第 4 键会右偏 32dp)
+            Box(Modifier.fillMaxWidth().padding(top = 16.dp)) {
                 TransportButton(
-                    onClick = { controller.previous() },
-                    modifier = Modifier.padding(end = 16.dp),
+                    onClick = { controller.cyclePlayMode() },
+                    modifier = Modifier.align(Alignment.CenterStart),
                 ) {
-                    PrevIcon(color = c.ink, size = 28.dp)
+                    when (state.playMode) {
+                        PlayMode.SEQUENCE -> SequenceIcon(color = c.inkDim, size = 24.dp)
+                        PlayMode.SHUFFLE -> ShuffleIcon(color = c.ink, size = 24.dp)
+                        PlayMode.REPEAT_ONE -> RepeatOneIcon(color = c.ink, size = 24.dp)
+                    }
                 }
-                TransportButton(
-                    onClick = { controller.togglePlayPause() },
-                    modifier = Modifier.padding(end = 16.dp),
+                Row(
+                    Modifier.align(Alignment.Center),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    if (state.isPlaying) PauseIcon(color = c.ink, size = 28.dp)
-                    else PlayIcon(color = c.ink, size = 28.dp)
-                }
-                TransportButton(onClick = { controller.next() }) {
-                    NextIcon(color = c.ink, size = 28.dp)
+                    TransportButton(
+                        onClick = { controller.previous() },
+                        modifier = Modifier.padding(end = 16.dp),
+                    ) {
+                        PrevIcon(color = c.ink, size = 28.dp)
+                    }
+                    TransportButton(
+                        onClick = { controller.togglePlayPause() },
+                        modifier = Modifier.padding(end = 16.dp),
+                    ) {
+                        if (state.isPlaying) PauseIcon(color = c.ink, size = 28.dp)
+                        else PlayIcon(color = c.ink, size = 28.dp)
+                    }
+                    TransportButton(onClick = { controller.next() }) {
+                        NextIcon(color = c.ink, size = 28.dp)
+                    }
                 }
             }
         }
