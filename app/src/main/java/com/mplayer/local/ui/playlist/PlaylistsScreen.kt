@@ -28,8 +28,8 @@ import com.mplayer.local.ui.theme.MplayerTheme
 import com.mplayer.local.ui.theme.MplayerType
 
 /**
- * 播放列表页(设计草图「列表」Tab,spec F2):
- * 新建(空/全部加入)、改名、删除;行点击进入歌单详情。
+ * 歌单页(原「列表」Tab,2026-12-07 改名,spec F2):
+ * 新建(空/全部加入)、改名、删除;行点击进入歌单详情;行内显示歌曲数(R7)。
  */
 @Composable
 fun PlaylistsScreen(
@@ -37,7 +37,7 @@ fun PlaylistsScreen(
     onOpenPlaylist: (Long) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val playlists by model.playlists.collectAsStateWithLifecycle(initialValue = emptyList())
+    val playlists by model.playlistsWithCount.collectAsStateWithLifecycle(initialValue = emptyList())
     val c = MplayerTheme.colors
 
     // 删除二次确认(终审 M7):第一次点击变 [确认删除?],再点才真删
@@ -63,7 +63,7 @@ fun PlaylistsScreen(
         }
         Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
             TapText(
-                text = "[+空列表]",
+                text = "[+空歌单]",
                 style = MplayerType.sectionTab,
                 color = c.ink,
                 enabled = newName.isNotBlank(),
@@ -94,31 +94,32 @@ fun PlaylistsScreen(
                 Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(bottom = BottomListPadding),
             ) {
-                items(playlists, key = { it.id }) { pl ->
+                items(playlists, key = { it.playlist.id }) { pl ->
                     HorizontalRule()
-                    if (editingId == pl.id) {
+                    if (editingId == pl.playlist.id) {
                         PlaylistRenameRow(
-                            initial = pl.name,
+                            initial = pl.playlist.name,
                             onDone = { name ->
-                                model.rename(pl.id, name)
+                                model.rename(pl.playlist.id, name)
                                 editingId = null
                             },
                         )
                     } else {
                         PlaylistRow(
-                            playlist = pl,
-                            confirmDelete = confirmDeleteId == pl.id,
-                            onOpen = { onOpenPlaylist(pl.id) },
+                            playlist = pl.playlist,
+                            trackCount = pl.trackCount,
+                            confirmDelete = confirmDeleteId == pl.playlist.id,
+                            onOpen = { onOpenPlaylist(pl.playlist.id) },
                             onRename = {
-                                editName = pl.name
-                                editingId = pl.id
+                                editName = pl.playlist.name
+                                editingId = pl.playlist.id
                             },
                             onDelete = {
-                                if (confirmDeleteId == pl.id) {
-                                    model.delete(pl.id)
+                                if (confirmDeleteId == pl.playlist.id) {
+                                    model.delete(pl.playlist.id)
                                     confirmDeleteId = null
                                 } else {
-                                    confirmDeleteId = pl.id
+                                    confirmDeleteId = pl.playlist.id
                                 }
                             },
                         )
@@ -132,6 +133,7 @@ fun PlaylistsScreen(
 @Composable
 private fun PlaylistRow(
     playlist: PlaylistEntity,
+    trackCount: Int,
     confirmDelete: Boolean,
     onOpen: () -> Unit,
     onRename: () -> Unit,
@@ -150,14 +152,22 @@ private fun PlaylistRow(
             text = playlist.name,
             style = MplayerType.trackTitle,
             color = c.ink,
+            maxLines = 1,
             modifier = Modifier.weight(1f),
+        )
+        // 行内歌曲数(R7,歌单 Tab 2026-12-07):名称右侧灰色小字
+        Text(
+            text = "$trackCount 首",
+            style = MplayerType.sectionTab,
+            color = c.inkDim,
+            modifier = Modifier.padding(start = 8.dp),
         )
         TapText(
             text = "[改名]",
             style = MplayerType.sectionTab,
             color = c.inkDim,
             onClick = onRename,
-            modifier = Modifier.padding(end = 16.dp),
+            modifier = Modifier.padding(start = 16.dp),
         )
         TapText(
             text = if (confirmDelete) "[确认删除?]" else "[删除]",
