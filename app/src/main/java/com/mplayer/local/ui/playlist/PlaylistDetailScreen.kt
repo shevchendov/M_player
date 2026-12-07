@@ -1,25 +1,38 @@
 package com.mplayer.local.ui.playlist
 
+import android.widget.Toast
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mplayer.local.data.db.TrackEntity
 import com.mplayer.local.playback.PlaybackUiState
 import com.mplayer.local.playback.isCurrentTrack
 import com.mplayer.local.ui.components.BottomListPadding
+import com.mplayer.local.ui.components.SelectionBar
+import com.mplayer.local.ui.components.SelectionBarHeight
 import com.mplayer.local.ui.components.TapText
 import com.mplayer.local.ui.components.TrackRow
 import com.mplayer.local.ui.theme.HorizontalRule
@@ -29,7 +42,8 @@ import kotlinx.coroutines.launch
 
 /**
  * 歌单详情(设计 §6「列表」二级页):
- * 整表加入队列、逐条试播、移出条目(position 保留空洞)。
+ * 整表加入队列、逐条试播、移出条目(position 保留空洞);
+ * 批量选区(歌单批量 2026-12-07):[选择] 进选区 → 批量移出 / 加入其他歌单(范围 B)。
  */
 @Composable
 fun PlaylistDetailScreen(
@@ -39,76 +53,173 @@ fun PlaylistDetailScreen(
     onBack: () -> Unit,
     onPlayTrack: (List<TrackEntity>, Int) -> Unit,
     playback: PlaybackUiState = PlaybackUiState(),
+    // ---- 批量选区(歌单批量 2026-12-07):MainActivity 单点下发/上抛 ----
+    miniBarVisible: Boolean = false,
+    batchWriting: Boolean = false,
+    onBatchAddToPlaylist: ((trackIds: List<Long>, onFinished: (Int, Int) -> Unit) -> Unit)? = null,
 ) {
     val entries by model.entriesWithTracks(playlistId).collectAsStateWithLifecycle(initialValue = emptyList())
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
     val c = MplayerTheme.colors
     // track 与其 entry 配对后按下标遍历,点播索引与列表严格对齐(终审 M3)
     val rows = entries.mapNotNull { e -> e.track?.let { t -> e to t } }
     val tracks = rows.map { it.second }
 
-    Column(Modifier.fillMaxSize()) {
-        Row(
-            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            TapText(
-                text = "←",
-                style = MplayerType.screenTitle,
-                color = c.ink,
-                onClick = onBack,
-            )
-            Text(
-                text = playlistName,
-                style = MplayerType.screenTitle,
-                color = c.ink,
-                modifier = Modifier.weight(1f),
-            )
-            TapText(
-                text = "[加入队列]",
-                style = MplayerType.sectionTab,
-                color = c.ink,
-                onClick = {
-                    scope.launch { model.enqueue(playlistId) }
-                },
-            )
-        }
-        HorizontalRule()
+    // 选区状态(remember 非 saveable:离页组合销毁归零;旋转丢选区与乐库同款取舍 M5)
+    var selectMode by remember { mutableStateOf(false) }
+    var selectedIds by remember { mutableStateOf(emptySet<Long>()) }
+    // [移出] 写入态(本地);[加入其他歌单] 的写入态是 MainActivity 下发的 batchWriting
+    var removing by remember { mutableStateOf(false) }
+    fun exitSelection() {
+        selectMode = false
+        selectedIds = emptySet()
+    }
+    fun toggleSelect(id: Long) {
+        selectedIds = if (id in selectedIds) selectedIds - id else selectedIds + id
+    }
 
-        if (rows.isEmpty()) {
+    // D4:返回键=退选区(详情页无既有 BackHandler,本处晚于 MainActivity:74 注册 → 选区优先,退完才弹路由栈)
+    BackHandler(enabled = selectMode) { exitSelection() }
+
+    // D5 幽灵修剪:条目被移出/曲目被删后选区自动收缩,n/m 恒真实(技术评审 I3)
+    LaunchedEffect(rows) {
+        if (selectMode) selectedIds = selectedIds intersect rows.map { it.second.id }.toSet()
+    }
+
+    Box(Modifier.fillMaxSize()) {
+        Column(Modifier.fillMaxSize()) {
             Row(
-                Modifier.fillMaxSize(),
-                horizontalArrangement = androidx.compose.foundation.layout.Arrangement.Center,
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(text = "歌单为空", style = MplayerType.sectionTab, color = c.inkDim)
-            }
-        } else {
-            LazyColumn(
-                Modifier.fillMaxSize(),
-                // 详情页有迷你条悬浮:底部留白统一引用共享常量
-                contentPadding = PaddingValues(bottom = BottomListPadding),
-            ) {
-                itemsIndexed(rows) { i, (entry, track) ->
-                    // trailing 显式命名:TrackRow 末参现是 onDelete(长按删除),尾随 lambda 会被误绑
-                    TrackRow(
-                        i,
-                        track,
-                        onClick = { onPlayTrack(tracks, i) },
-                        isCurrent = playback.isCurrentTrack(track.sourceUri),
-                        currentPaused = !playback.isPlaying,
-                        trailing = {
-                            TapText(
-                                text = "[移出]",
-                                style = MplayerType.sectionTab,
-                                color = c.inkDim,
-                                onClick = { model.removeEntry(playlistId, entry.entry.trackId) },
-                                modifier = Modifier.padding(start = 12.dp),
-                            )
+                TapText(
+                    text = "←",
+                    style = MplayerType.screenTitle,
+                    color = c.ink,
+                    onClick = onBack,
+                )
+                Text(
+                    text = playlistName,
+                    style = MplayerType.screenTitle,
+                    color = c.ink,
+                    modifier = Modifier.weight(1f),
+                    // M4:四元素头部防窄屏溢出
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                // S1:选区模式隐藏 [加入队列](四元素挤压;选区的心智是整理,不是播放)
+                if (!selectMode) {
+                    TapText(
+                        text = "[加入队列]",
+                        style = MplayerType.sectionTab,
+                        color = c.ink,
+                        onClick = {
+                            scope.launch { model.enqueue(playlistId) }
                         },
                     )
-                    HorizontalRule()
                 }
+                // M4:空歌单无 [选择] 键(无可选对象)
+                if (rows.isNotEmpty()) {
+                    TapText(
+                        text = if (selectMode) "[全选]" else "[选择]",
+                        style = MplayerType.sectionTab,
+                        color = c.ink,
+                        onClick = {
+                            if (!selectMode) {
+                                selectMode = true
+                            } else if (selectedIds.size == tracks.size) {
+                                selectedIds = emptySet() // D6:全选再点=清空
+                            } else {
+                                selectedIds = tracks.map { it.id }.toSet()
+                            }
+                        },
+                    )
+                }
+            }
+            HorizontalRule()
+
+            if (rows.isEmpty()) {
+                Row(
+                    Modifier.fillMaxSize(),
+                    horizontalArrangement = androidx.compose.foundation.layout.Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(text = "歌单为空", style = MplayerType.sectionTab, color = c.inkDim)
+                }
+            } else {
+                LazyColumn(
+                    Modifier.weight(1f),
+                    // 详情页有迷你条悬浮:底部留白统一引用共享常量;选区态增高防末行被操作栏遮挡(I2)
+                    contentPadding = PaddingValues(
+                        bottom = if (selectMode) BottomListPadding + SelectionBarHeight + 16.dp else BottomListPadding,
+                    ),
+                ) {
+                    itemsIndexed(rows) { i, (entry, track) ->
+                        // trailing 显式命名:TrackRow 末参现是 onDelete(长按删除),尾随 lambda 会被误绑
+                        TrackRow(
+                            i,
+                            track,
+                            onClick = { onPlayTrack(tracks, i) },
+                            isCurrent = playback.isCurrentTrack(track.sourceUri),
+                            currentPaused = !playback.isPlaying,
+                            selectMode = selectMode,
+                            selected = track.id in selectedIds,
+                            onToggleSelect = { toggleSelect(track.id) },
+                            // C1:选区模式行尾 [移出] 隐藏(与底栏双删除入口并存会打架,移出仅走底栏);
+                            // 以条件空渲染实现,规避 if-null-else 的 Composable lambda 推断缺陷(Task 4 Ruling 同款)
+                            trailing = {
+                                if (!selectMode) {
+                                    TapText(
+                                        text = "[移出]",
+                                        style = MplayerType.sectionTab,
+                                        color = c.inkDim,
+                                        onClick = { model.removeEntry(playlistId, entry.entry.trackId) },
+                                        modifier = Modifier.padding(start = 12.dp),
+                                    )
+                                }
+                            },
+                        )
+                        HorizontalRule()
+                    }
+                }
+            }
+        }
+
+        if (selectMode) {
+            SelectionBar(
+                countText = "已选 ${selectedIds.size}/${tracks.size}", // S6 n/m 锚点
+                miniBarVisible = miniBarVisible,
+                onCancel = { exitSelection() },
+                modifier = Modifier.align(Alignment.BottomCenter),
+            ) {
+                TapText(
+                    text = if (batchWriting) "[写入中…]" else "[加入其他歌单]",
+                    enabled = !batchWriting && selectedIds.isNotEmpty(),
+                    style = MplayerType.sectionTab,
+                    color = c.ink,
+                    onClick = {
+                        // B 规则(用户拍板):加入其他歌单后清空勾选但**不退选区**——可无缝续接移出/再选;
+                        // 该语义即本调用点的 onFinished 闭包,与乐库「退选区」的差异全在此(评审 C2)
+                        onBatchAddToPlaylist?.invoke(selectedIds.toList()) { _, _ -> selectedIds = emptySet() }
+                    },
+                )
+                Spacer(Modifier.width(12.dp))
+                TapText(
+                    text = if (removing) "[写入中…]" else "[移出]",
+                    enabled = !removing && selectedIds.isNotEmpty(),
+                    style = MplayerType.sectionTab,
+                    color = c.ink,
+                    onClick = {
+                        removing = true
+                        val count = selectedIds.size // 先捕获:exitSelection 会清空
+                        model.removeTracksAsync(playlistId, selectedIds.toList()) {
+                            removing = false
+                            Toast.makeText(context, "已移出 $count 首", Toast.LENGTH_SHORT).show()
+                            exitSelection()
+                        }
+                    },
+                )
             }
         }
     }
