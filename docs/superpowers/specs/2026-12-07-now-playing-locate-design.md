@@ -8,7 +8,7 @@
 
 ## 行为定义
 
-- 触发：`LibrarySongList` 进入组合时执行一次（`LaunchedEffect(Unit)`）。覆盖场景：从播放页/设置页返回乐库、切 Tab 回乐库、播放中冷启动（快照恢复队列后乐库自动定位）。
+- 触发：`LibrarySongList` 进入组合时执行一次（`LaunchedEffect(Unit)`；**实现经预评审修正：key 为 `LaunchedEffect(locatePlaying, playback.currentUri)` + `located` 一次性守卫**——冷启动快照恢复的 currentUri 异步晚于乐库 Ready 到达，靠 key 重触发补定位，见计划 Review Focus 1）。覆盖场景：从播放页/设置页返回乐库、切 Tab 回乐库、播放中冷启动（快照恢复队列后乐库自动定位）。
 - 定位：`listState.scrollToItem(index)` 瞬跳到该行（无动画，主流播放器惯例；300+ 行距离平滑滚动近似闪屏）。
 - 不触发：无播放、在线曲（伪 uri 不匹配）、列表不含当前曲；播放中用户手动滚走后切歌**不跟随**（仅进入组合时定位一次——「打开详情再返回」语义，避免打断浏览）。
 

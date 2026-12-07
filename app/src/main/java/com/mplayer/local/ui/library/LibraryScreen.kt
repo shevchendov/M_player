@@ -393,6 +393,7 @@ private fun LibrarySongList(
     val listState = rememberLazyListState()
     // 返回乐库/二级页时定位到正在播放的行(进入组合后首次命中即定位;切歌不跟随,见 spec)
     // key 含 playback.currentUri:冷启动快照恢复的 currentUri 晚于乐库 Ready 到达,靠重触发补定位
+    // located 用 remember 非 saveable:旋转后重定位一次,补偿列表位置随组合销毁丢失(有意取舍,终审 Minor 2)
     var located by remember { mutableStateOf(false) }
     LaunchedEffect(locatePlaying, playback.currentUri) {
         if (!locatePlaying || located) return@LaunchedEffect
