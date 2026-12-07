@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -54,6 +55,8 @@ import com.mplayer.local.playback.PlaybackUiState
 import com.mplayer.local.playback.currentTrackIndexIn
 import com.mplayer.local.playback.isCurrentTrack
 import com.mplayer.local.ui.components.BottomListPadding
+import com.mplayer.local.ui.components.SelectionBar
+import com.mplayer.local.ui.components.SelectionBarHeight
 import com.mplayer.local.ui.components.TapText
 import com.mplayer.local.ui.components.MplayerTextField
 import com.mplayer.local.ui.components.TrackRow
@@ -127,6 +130,10 @@ fun LibraryScreen(
     playback: PlaybackUiState = PlaybackUiState(),
     // 「+歌单」入口(添加到歌单 2026-12-07):null(默认)= 滑出区仅删除,零变化
     onAddToPlaylist: ((TrackEntity) -> Unit)? = null,
+    // ---- 批量选区(歌单批量 2026-12-07):MainActivity 单点下发/上抛 ----
+    miniBarVisible: Boolean = false,
+    batchWriting: Boolean = false,
+    onBatchAddToPlaylist: ((trackIds: List<Long>, onFinished: (Int, Int) -> Unit) -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val model: LibraryViewModel = viewModel(initializer = {
@@ -240,6 +247,9 @@ fun LibraryScreen(
                     onSongFileDeleted = model::onSongFileDeleted,
                     playback = playback,
                     onAddToPlaylist = onAddToPlaylist,
+                    miniBarVisible = miniBarVisible,
+                    batchWriting = batchWriting,
+                    onBatchAddToPlaylist = onBatchAddToPlaylist,
                 )
             } else {
             // Tab 行(下划线式选中态,设计 §6);横向可滚动防窄屏/大字体溢出(终审 M9)
@@ -305,6 +315,9 @@ fun LibraryScreen(
                                             onSongFileDeleted = model::onSongFileDeleted,
                                             playback = playback,
                                             onAddToPlaylist = onAddToPlaylist,
+                                            miniBarVisible = miniBarVisible,
+                                            batchWriting = batchWriting,
+                                            onBatchAddToPlaylist = onBatchAddToPlaylist,
                                         )
                                     } else {
                                         // 一级页:分组列表
@@ -347,6 +360,9 @@ fun LibraryScreen(
                                             playback = playback,
                                             locatePlaying = true,
                                             onAddToPlaylist = onAddToPlaylist,
+                                            miniBarVisible = miniBarVisible,
+                                            batchWriting = batchWriting,
+                                            onBatchAddToPlaylist = onBatchAddToPlaylist,
                                         )
                                     }
                                 }
@@ -394,6 +410,12 @@ private fun LibrarySongList(
     locatePlaying: Boolean = false,
     // 「+歌单」回调(添加到歌单 2026-12-07):null(默认)= 仅删除按钮;非 null 时行滑出区双按钮
     onAddToPlaylist: ((TrackEntity) -> Unit)? = null,
+    // ---- 批量选区(歌单批量 2026-12-07) ----
+    miniBarVisible: Boolean = false,
+    batchWriting: Boolean = false,
+    // D5:搜索页传 query,词变更即清空勾选并退选区(其余调用点默认 null)
+    resetKey: Any? = null,
+    onBatchAddToPlaylist: ((trackIds: List<Long>, onFinished: (Int, Int) -> Unit) -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -411,6 +433,27 @@ private fun LibrarySongList(
         }
     }
     var revealedKey by remember { mutableStateOf<String?>(null) }
+
+    // 选区状态:remember 非 saveable——切 Tab/离页组合销毁即归零(D5 幽灵选区契约的一半);
+    // 旋转丢选区与 revealedKey 同款取舍(M5)
+    var selectMode by remember { mutableStateOf(false) }
+    var selectedIds by remember { mutableStateOf(emptySet<Long>()) }
+    fun enterSelection() { selectMode = true; revealedKey = null } // 进选区先收滑出(D2,并入收起契约)
+    fun exitSelection() { selectMode = false; selectedIds = emptySet() }
+    fun toggleSelect(id: Long) {
+        selectedIds = if (id in selectedIds) selectedIds - id else selectedIds + id
+    }
+
+    // D5 幽灵修剪:勾选后曲目被外部删除/重扫 → 选区自动收缩,n/m 恒真实、无悬空写入(技术评审 I3)
+    LaunchedEffect(tracks) {
+        if (selectMode) selectedIds = selectedIds intersect tracks.map { it.id }.toSet()
+    }
+    // D5 搜索词变更重置(resetKey=query;其余调用点 null 首跑 no-op)
+    LaunchedEffect(resetKey) { if (resetKey != null) exitSelection() }
+
+    // D4:返回键=退选区不退页面;组合顺序晚于 LibraryScreen:190 与 MainActivity:74 → 优先级最高
+    BackHandler(enabled = selectMode) { exitSelection() }
+
     // M3:系统确认窗在途的 DB 行 id,经 rememberSaveable 存活 —— 旋转/进程重建后结果
     // 回调才到达,若不持久则文件已删而 DB 行未清(DOWNLOADED 幽灵行)。只存行 id:
     // uri 在 launch 前已消费,回调收尾只需要 trackId(简化且天然可 saveable)。
@@ -482,6 +525,7 @@ private fun LibrarySongList(
         if (listState.isScrollInProgress) revealedKey = null
     }
 
+    val c = MplayerTheme.colors
     Box(
         Modifier
             .fillMaxSize()
@@ -491,33 +535,90 @@ private fun LibrarySongList(
                 indication = null,
             ) { revealedKey = null },
     ) {
-        LazyColumn(
-            state = listState,
-            contentPadding = PaddingValues(bottom = BottomListPadding),
-        ) {
-            // 稳定 key = DB 行 id:重扫后行位移不破复合态;reveal 以同串键控,身份稳定
-            itemsIndexed(tracks, key = { _, item -> "t${item.id}" }) { i, track ->
-                val rowKey = "t${track.id}"
-                TrackRow(
-                    index = i,
-                    track = track,
+        Column(Modifier.fillMaxSize()) {
+            // 头行固定于 LazyColumn 之外(技术评审 I4:作 item[0] 会使 scrollToItem 定位 +1 错位,禁止)
+            if (onBatchAddToPlaylist != null) {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Spacer(Modifier.weight(1f))
+                    TapText(
+                        text = if (selectMode) "[全选]" else "[选择]",
+                        style = MplayerType.sectionTab,
+                        color = c.ink,
+                        onClick = {
+                            if (!selectMode) {
+                                enterSelection()
+                            } else if (selectedIds.size == tracks.size) {
+                                selectedIds = emptySet() // D6:全选再点=清空
+                            } else {
+                                selectedIds = tracks.map { it.id }.toSet()
+                            }
+                        },
+                    )
+                }
+            }
+            LazyColumn(
+                state = listState,
+                modifier = Modifier.weight(1f), // Column 内必须 weight(原先独占 Box)
+                contentPadding = PaddingValues(
+                    // I2:选区态增高,防末行被操作栏遮挡([全选] 想选的末行必须可点)
+                    bottom = if (selectMode) BottomListPadding + SelectionBarHeight + 16.dp else BottomListPadding,
+                ),
+            ) {
+                // 稳定 key = DB 行 id:重扫后行位移不破复合态;reveal 以同串键控,身份稳定
+                itemsIndexed(tracks, key = { _, item -> "t${item.id}" }) { i, track ->
+                    val rowKey = "t${track.id}"
+                    val revealRow: () -> Unit = { revealedKey = rowKey }
+                    TrackRow(
+                        index = i,
+                        track = track,
+                        // onClick 原样不动:选区态点行切换由 TrackRow 变体内部 rowClick 承担(选区态不可达)
+                        onClick = {
+                            if (revealedKey == rowKey) revealedKey = null else onPlayTrack(tracks, i)
+                        },
+                        // D2;lambda 先提为具名值:if-else 内联 lambda 会被推断成 Unit?(Kotlin 推断局限)
+                        onLongClick = if (selectMode) null else revealRow,
+                        selectMode = selectMode,
+                        selected = track.id in selectedIds,
+                        onToggleSelect = { toggleSelect(track.id) },
+                        revealed = revealedKey == rowKey,
+                        onDelete = { deleteTrack(track) },
+                        onAddToPlaylist = onAddToPlaylist?.let { handler ->
+                            {
+                                // 评审 I1:先收起本行滑出再上抛(弹层关闭后行不残留展开态;先例:删除按钮)
+                                revealedKey = null
+                                handler(track)
+                            }
+                        },
+                        isCurrent = playback.isCurrentTrack(track.sourceUri),
+                        currentPaused = !playback.isPlaying,
+                    )
+                    HorizontalRule()
+                }
+            }
+        }
+        if (selectMode && onBatchAddToPlaylist != null) {
+            SelectionBar(
+                countText = "已选 ${selectedIds.size}/${tracks.size}", // S6 n/m 锚点
+                miniBarVisible = miniBarVisible,
+                onCancel = { exitSelection() },
+                modifier = Modifier.align(Alignment.BottomCenter),
+            ) {
+                // S3 写入态:仅动作键禁用+文案变[写入中…];[取消]/返回恒可用(M1)
+                TapText(
+                    text = if (batchWriting) "[写入中…]" else "[加入歌单]",
+                    enabled = !batchWriting && selectedIds.isNotEmpty(),
+                    style = MplayerType.sectionTab,
+                    color = c.ink,
                     onClick = {
-                        if (revealedKey == rowKey) revealedKey = null else onPlayTrack(tracks, i)
+                        // 乐库完成语义:退选区(与详情页「清勾不退」的差异全在 onFinished 闭包,评审 C2)
+                        onBatchAddToPlaylist(selectedIds.toList()) { _, _ -> exitSelection() }
                     },
-                    onLongClick = { revealedKey = rowKey },
-                    revealed = revealedKey == rowKey,
-                    onDelete = { deleteTrack(track) },
-                    onAddToPlaylist = onAddToPlaylist?.let { handler ->
-                        {
-                            // 评审 I1:先收起本行滑出再上抛(弹层关闭后行不残留展开态;先例:删除按钮)
-                            revealedKey = null
-                            handler(track)
-                        }
-                    },
-                    isCurrent = playback.isCurrentTrack(track.sourceUri),
-                    currentPaused = !playback.isPlaying,
                 )
-                HorizontalRule()
             }
         }
     }
@@ -533,6 +634,10 @@ private fun GroupTrackListPane(
     onSongFileDeleted: (Long) -> Unit,
     playback: PlaybackUiState,
     onAddToPlaylist: ((TrackEntity) -> Unit)? = null,
+    // ---- 批量选区(歌单批量 2026-12-07) ----
+    miniBarVisible: Boolean = false,
+    batchWriting: Boolean = false,
+    onBatchAddToPlaylist: ((trackIds: List<Long>, onFinished: (Int, Int) -> Unit) -> Unit)? = null,
 ) {
     val c = MplayerTheme.colors
     if (tracks.isEmpty()) {
@@ -553,7 +658,7 @@ private fun GroupTrackListPane(
             Text(text = groupName, style = MplayerType.screenTitle, color = c.ink)
         }
         HorizontalRule()
-        LibrarySongList(tracks, onPlayTrack, onSongFileDeleted, playback, locatePlaying = true, onAddToPlaylist = onAddToPlaylist)
+        LibrarySongList(tracks, onPlayTrack, onSongFileDeleted, playback, locatePlaying = true, onAddToPlaylist = onAddToPlaylist, miniBarVisible = miniBarVisible, batchWriting = batchWriting, onBatchAddToPlaylist = onBatchAddToPlaylist)
     }
 }
 
@@ -567,6 +672,10 @@ private fun SearchPane(
     onSongFileDeleted: (Long) -> Unit,
     playback: PlaybackUiState,
     onAddToPlaylist: ((TrackEntity) -> Unit)? = null,
+    // ---- 批量选区(歌单批量 2026-12-07) ----
+    miniBarVisible: Boolean = false,
+    batchWriting: Boolean = false,
+    onBatchAddToPlaylist: ((trackIds: List<Long>, onFinished: (Int, Int) -> Unit) -> Unit)? = null,
 ) {
     val c = MplayerTheme.colors
     var query by remember { mutableStateOf("") }
@@ -599,7 +708,7 @@ private fun SearchPane(
         if (tracks.isEmpty()) {
             PaneMessage("无匹配结果")
         } else {
-            LibrarySongList(tracks, onPlayTrack, onSongFileDeleted, playback, onAddToPlaylist = onAddToPlaylist)
+            LibrarySongList(tracks, onPlayTrack, onSongFileDeleted, playback, onAddToPlaylist = onAddToPlaylist, miniBarVisible = miniBarVisible, batchWriting = batchWriting, resetKey = query, onBatchAddToPlaylist = onBatchAddToPlaylist)
         }
     }
 }

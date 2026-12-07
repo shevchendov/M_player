@@ -71,6 +71,8 @@ class MainActivity : ComponentActivity() {
                 val route by navigator.current.collectAsStateWithLifecycle()
 
                 // 系统返回键优先弹路由栈;栈底时走系统默认(退出)
+                // ⚠ 注册顺序契约(批量 2026-12-07):本 BackHandler 必须保持在 when(route) 之前组合(最先注册=最低优先),
+                // 子级页/选区 BackHandler 依赖「后注册者优先」压过它;重排到 when(route) 之后 = 优先级反转且编译期无感知
                 BackHandler(enabled = navigator.canGoBack) { navigator.back() }
 
                 // 播放列表 VM:Activity 级单例,曲库「列表」Tab 与详情页共享
