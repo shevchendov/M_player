@@ -35,6 +35,8 @@ data class PlaybackUiState(
     val currentUri: String? = null,
     /** 播放失败提示(M3 Task 5;null=无错误;错误条 UI 由 Task 8 消费)。 */
     val playbackError: String? = null,
+    /** 播放模式档位(syncState 由 repeatMode+shuffle 合成;UI 只读,切换走 cyclePlayMode)。 */
+    val playMode: PlayMode = PlayMode.SEQUENCE,
 )
 
 /** 队列编辑行 UI 模型(队列页用);uri 供 LazyColumn 稳定 key(终审 M1)。 */
@@ -312,6 +314,14 @@ class PlaybackController(
     fun previous() { controller?.seekToPrevious() }
     fun seekTo(positionMs: Long) { controller?.seekTo(positionMs) }
 
+    /** 切换播放模式(四档轮转);两开关恒双写,防残留(spec 评审 I2)。 */
+    fun cyclePlayMode() {
+        val c = controller ?: return
+        val (rm, sh) = _state.value.playMode.next().toPlayerParams()
+        c.repeatMode = rm
+        c.shuffleModeEnabled = sh
+    }
+
     /** 播放页轮询:主线程读当前位置写入 state(MediaController 仅主线程访问,台账裁决)。 */
     fun refreshPosition() {
         val c = controller ?: return
@@ -390,6 +400,7 @@ class PlaybackController(
             artist = item?.mediaMetadata?.artist?.toString(),
             queueSize = player.mediaItemCount,
             currentUri = item?.localConfiguration?.uri?.toString(),
+            playMode = playModeFrom(player.repeatMode, player.shuffleModeEnabled),
         )
     }
 }
