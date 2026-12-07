@@ -57,7 +57,7 @@
 
 ### VM 批量方法（数据层零新建表）
 
-- `addTracks(playlistId, trackIds): Pair<Int, Int>`（suspend，@Transaction 防半写，M6）：单遍查重+追加，返回 (新增数, 已存在数)——toast 三分支的数据来源。**existed 口径（钉进 KDoc）**：`entriesFor(playlistId)` 取已有 trackId 集 → `added = trackIds.count { it !in existing }`、`existed = trackIds.size - added`；追加 position 从 max+1 连续递增（对齐 addTrack）；输入无重复（乐库选区是 id 集合；详情页 PK 保证同曲单歌单内至多一条）；KDoc 注明 insertAll 为 OnConflictStrategy.REPLACE，预过滤后并发漏网会删旧插新移动 position（自用可接受）。
+- `addTracks(playlistId, trackIds): Pair<Int, Int>`（suspend，M6；**终审 I-2 落地口径**：未显式 @Transaction——insertAll 为单次 DAO 调用，Room 对批量 @Insert 自动包事务无半写；查重-插入窗口的并发漏网由复合主键（playlistId+trackId）+ REPLACE 兜底为「删旧插新」而非重复行，KDoc 注明自用可接受）：单遍查重+追加，返回 (新增数, 已存在数)——toast 三分支的数据来源。**existed 口径（钉进 KDoc）**：`entriesFor(playlistId)` 取已有 trackId 集 → `added = trackIds.count { it !in existing }`、`existed = trackIds.size - added`；追加 position 从 max+1 连续递增（对齐 addTrack）；输入无重复（乐库选区是 id 集合；详情页 PK 保证同曲单歌单内至多一条）；KDoc 注明 insertAll 为 OnConflictStrategy.REPLACE，预过滤后并发漏网会删旧插新移动 position（自用可接受）。
 - `removeTracks(playlistId, trackIds)`（suspend）。
 - UI 异步包装（对齐单曲 addToPlaylistAsync 先例，M3）：`addTracksAsync(..., onDone: (Int, Int) -> Unit)`、`removeTracksAsync(..., onDone: () -> Unit)`、`createEmptyAndAddTracksAsync(name, trackIds, onDone: (Int, Int) -> Unit)`（isBlank 前置卫对齐单曲先例）。
 

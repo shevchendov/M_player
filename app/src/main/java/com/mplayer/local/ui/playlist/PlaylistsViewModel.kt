@@ -128,9 +128,14 @@ class PlaylistsViewModel(
         viewModelScope.launch { removeTracks(playlistId, trackIds); onDone() }
     }
 
-    /** UI 用异步包装:新建空歌单并批量加入(弹层「+新建并加入」批量版);单协程保「加完才 toast/关层」时序。 */
+    /** UI 用异步包装:新建空歌单并批量加入(弹层「+新建并加入」批量版);单协程保「加完才 toast/关层」时序。
+     *  终审 I-1:isBlank 卫命中也回调 (0, trackIds.size),防调用方 batchWriting 卡「写入中…」禁用
+     *  (当前不可达:弹层 enabled = newName.isNotBlank() 保证 trim 后非空;契约显式化)。 */
     fun createEmptyAndAddTracksAsync(name: String, trackIds: List<Long>, onDone: (Int, Int) -> Unit = { _, _ -> }) {
-        if (name.isBlank()) return
+        if (name.isBlank()) {
+            onDone(0, trackIds.size)
+            return
+        }
         viewModelScope.launch {
             val id = createEmpty(name.trim())
             val (added, existed) = addTracks(id, trackIds)
