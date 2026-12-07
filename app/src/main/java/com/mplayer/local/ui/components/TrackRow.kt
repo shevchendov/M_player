@@ -24,6 +24,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.mplayer.local.data.db.TrackEntity
 import com.mplayer.local.ui.theme.MplayerTheme
@@ -106,6 +107,13 @@ fun RevealableRow(
  * - 展开行的收起语义由调用方实现(推荐最小集,见 LibrarySongList/OnlinePane KDoc):
  *   行体点按仅收起不触发播放、长按别行切换、滚动收起、点删除执行并收起;
  * - [onLongClick] null(默认)→ 原纯点按行,零行为变化。
+ *
+ * 当前播放高亮(设计 2026-12-07 now-playing-highlight):
+ * - [isCurrent] = 本行是当前播放曲(含暂停) → 序号位换指示符 + 标题加粗;
+ * - [currentPaused] = isCurrent 时 true 显示暂停符 ‖,false(播放中)显示 ▶;
+ * - ▶ 追加 \uFE0E 强制文本样式(U+25B6 是 emoji 参考字符,防彩色 emoji 劫持,
+ *   先例 LibraryScreen 齿轮 ⚙\uFE0E);‖(U+2016)非 emoji 参考字符,裸用;
+ * - 指示符走字体 fallback 字宽不可控 → 序号 Text 补 maxLines = 1 防折行撑高行。
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -117,6 +125,8 @@ fun TrackRow(
     onLongClick: (() -> Unit)? = null,
     revealed: Boolean = false,
     onDelete: (() -> Unit)? = null,
+    isCurrent: Boolean = false,
+    currentPaused: Boolean = false,
 ) {
     val c = MplayerTheme.colors
     if (onLongClick == null) {
@@ -127,7 +137,7 @@ fun TrackRow(
                 .padding(horizontal = 12.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            TrackRowContent(index, track, trailing)
+            TrackRowContent(index, track, trailing, isCurrent, currentPaused)
         }
     } else {
         checkNotNull(onDelete) { "长按展开的行必须提供 onDelete(否则按钮无意义)" }
@@ -139,28 +149,36 @@ fun TrackRow(
                     .padding(horizontal = 12.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                TrackRowContent(index, track, trailing)
+                TrackRowContent(index, track, trailing, isCurrent, currentPaused)
             }
         }
     }
 }
 
-/** 行内容主体(序号 + 标题/艺术家 + 时长 + trailing),供普通/长按两形态复用;RowScope 内调用。 */
+/** 行内容主体(序号/播放指示符 + 标题/艺术家 + 时长 + trailing),供普通/长按两形态复用;RowScope 内调用。 */
 @Composable
 private fun RowScope.TrackRowContent(
     index: Int,
     track: TrackEntity,
     trailing: (@Composable () -> Unit)?,
+    isCurrent: Boolean = false,
+    currentPaused: Boolean = false,
 ) {
     val c = MplayerTheme.colors
     Text(
-        "%02d".format(index + 1),
+        if (isCurrent) (if (currentPaused) "‖" else "▶\uFE0E") else "%02d".format(index + 1),
         style = MplayerType.trackMeta,
-        color = c.inkDim,
+        color = if (isCurrent) c.ink else c.inkDim,
+        maxLines = 1,
         modifier = Modifier.width(28.dp),
     )
     Column(Modifier.weight(1f)) {
-        Text(track.title, style = MplayerType.trackTitle, color = c.ink, maxLines = 1)
+        Text(
+            track.title,
+            style = if (isCurrent) MplayerType.trackTitle.copy(fontWeight = FontWeight.Bold) else MplayerType.trackTitle,
+            color = c.ink,
+            maxLines = 1,
+        )
         Text(track.artist ?: "—", style = MplayerType.trackMeta, color = c.inkDim, maxLines = 1)
     }
     Text(formatTime(track.durationMs), style = MplayerType.time, color = c.inkDim)
