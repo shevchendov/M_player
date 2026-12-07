@@ -172,6 +172,7 @@ class MainActivity : ComponentActivity() {
                             artist = playback.artist,
                             isPlaying = playback.isPlaying,
                             onTogglePlayPause = { controller.togglePlayPause() },
+                            onSkipNext = { controller.next() },
                             onOpen = { navigator.open(Route.NowPlaying) },
                             modifier = Modifier.align(Alignment.BottomCenter),
                         )
