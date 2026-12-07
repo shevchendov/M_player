@@ -102,6 +102,14 @@ interface PlaylistDao {
     @Query("SELECT * FROM playlists ORDER BY createdAt")
     fun all(): Flow<List<PlaylistEntity>>
 
+    /** 歌单行带条目数(乐库歌单筛选 2026-12-07,R7):LEFT JOIN 保无条目歌单 count=0。 */
+    @Query(
+        "SELECT playlists.*, COUNT(playlist_entries.trackId) AS trackCount " +
+            "FROM playlists LEFT JOIN playlist_entries ON playlists.id = playlist_entries.playlistId " +
+            "GROUP BY playlists.id ORDER BY playlists.createdAt",
+    )
+    fun allWithCount(): Flow<List<PlaylistWithCount>>
+
     @Query("DELETE FROM playlists WHERE id = :id")
     suspend fun delete(id: Long)
 }
@@ -113,6 +121,12 @@ data class PlaylistEntryWithTrack(
     val track: TrackEntity?,
 )
 
+/** 歌单行带条目计数(歌单 Tab R7;LEFT JOIN 保空歌单 0 首)。 */
+data class PlaylistWithCount(
+    @Embedded val playlist: PlaylistEntity,
+    val trackCount: Int,
+)
+
 @Dao
 interface PlaylistEntryDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
@@ -120,6 +134,10 @@ interface PlaylistEntryDao {
 
     @Query("SELECT * FROM playlist_entries WHERE playlistId = :playlistId ORDER BY position")
     suspend fun entriesFor(playlistId: Long): List<PlaylistEntryEntity>
+
+    /** 歌单内曲目 id 流(乐库筛选 2026-12-07,R2):Room flow 自动跟随条目增删。 */
+    @Query("SELECT trackId FROM playlist_entries WHERE playlistId = :playlistId ORDER BY position")
+    fun trackIdsIn(playlistId: Long): Flow<List<Long>>
 
     @Transaction
     @Query("SELECT * FROM playlist_entries WHERE playlistId = :playlistId ORDER BY position")

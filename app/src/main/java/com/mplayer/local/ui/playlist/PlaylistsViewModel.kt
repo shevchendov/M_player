@@ -7,9 +7,11 @@ import com.mplayer.local.data.db.PlaylistEntity
 import com.mplayer.local.data.db.PlaylistEntryDao
 import com.mplayer.local.data.db.PlaylistEntryEntity
 import com.mplayer.local.data.db.PlaylistEntryWithTrack
+import com.mplayer.local.data.db.PlaylistWithCount
 import com.mplayer.local.data.db.TrackEntity
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 /**
@@ -25,6 +27,12 @@ class PlaylistsViewModel(
 ) : ViewModel() {
 
     val playlists: Flow<List<PlaylistEntity>> = dao.all()
+
+    /** 歌单行带条目数(歌单 Tab R7);既有 [playlists] 流不动(AddToPlaylistSheet/MainActivity 零影响)。 */
+    val playlistsWithCount: Flow<List<PlaylistWithCount>> = dao.allWithCount()
+
+    /** 歌单内曲目 id 集(乐库筛选 R2/技术要点);Room flow 自动跟随条目增删。 */
+    fun trackIdsIn(playlistId: Long): Flow<Set<Long>> = entryDao.trackIdsIn(playlistId).map { it.toSet() }
 
     fun entriesWithTracks(playlistId: Long): Flow<List<PlaylistEntryWithTrack>> =
         entryDao.entriesWithTracks(playlistId)

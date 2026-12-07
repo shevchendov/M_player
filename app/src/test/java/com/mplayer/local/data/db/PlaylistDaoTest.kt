@@ -108,6 +108,28 @@ class PlaylistDaoTest {
         assertTrue(threw)
     }
 
+    @Test
+    fun all_with_count_reports_zero_for_empty_and_counts_entries_in_createdAt_order() = runTest {
+        val tracks = insertTracks(2)
+        val emptyId = db.playlistDao().insert(PlaylistEntity(name = "empty", createdAt = 1L))
+        val fullId = db.playlistDao().insert(PlaylistEntity(name = "full", createdAt = 2L))
+        db.playlistEntryDao().insertAll(
+            listOf(PlaylistEntryEntity(fullId, tracks[0].id, 0), PlaylistEntryEntity(fullId, tracks[1].id, 1)),
+        )
+        val rows = db.playlistDao().allWithCount().first()
+        assertEquals(listOf("empty", "full"), rows.map { it.playlist.name }) // createdAt 序
+        assertEquals(listOf(0, 2), rows.map { it.trackCount })               // LEFT JOIN 空歌单 0 首(R7)
+    }
+
+    @Test
+    fun track_ids_in_streams_entry_ids_and_tracks_deletes() = runTest {
+        val tracks = insertTracks(3)
+        val pid = playlistWithEntries(tracks.map { it.id })
+        assertEquals(tracks.map { it.id }, db.playlistEntryDao().trackIdsIn(pid).first())
+        db.playlistEntryDao().delete(pid, tracks[1].id)
+        assertEquals(listOf(tracks[0].id, tracks[2].id), db.playlistEntryDao().trackIdsIn(pid).first())
+    }
+
     // ---- PlaylistsViewModel(经真实内存库验证编排逻辑) ----
 
     private suspend fun vm(
