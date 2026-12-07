@@ -15,10 +15,12 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -131,6 +133,11 @@ private fun RevealButton(label: String, onClick: () -> Unit) {
  * - ▶ 追加 \uFE0E 强制文本样式(U+25B6 是 emoji 参考字符,防彩色 emoji 劫持,
  *   先例 LibraryScreen 齿轮 ⚙\uFE0E);‖(U+2016)非 emoji 参考字符,裸用;
  * - 指示符走字体 fallback 字宽不可控 → 序号 Text 补 maxLines = 1 防折行撑高行。
+ *
+ * 选区模式(歌单批量 2026-12-07):[selectMode] = true 时点行=勾/取消([onToggleSelect]),
+ * 行首自绘 20dp 直角勾选框([selected] 为真时 ink 实心,禁 Material Checkbox),长按滑出
+ * **整体禁用**(评审 D2:两套选择范式不打架);▶/‖ 在 TrackRowContent 序号列原位不动(S2 列对齐);
+ * 默认 false 零变化。
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -145,16 +152,27 @@ fun TrackRow(
     onAddToPlaylist: (() -> Unit)? = null,
     isCurrent: Boolean = false,
     currentPaused: Boolean = false,
+    selectMode: Boolean = false,
+    selected: Boolean = false,
+    onToggleSelect: (() -> Unit)? = null,
 ) {
     val c = MplayerTheme.colors
-    if (onLongClick == null) {
+    // 选区模式(歌单批量 2026-12-07):点行=勾/取消(onToggleSelect 缺省时退回 onClick 防御),
+    // 长按滑出整体禁用(D2)——有效回调统一在此收口,两分支只认 row*
+    val rowClick: () -> Unit = if (selectMode) (onToggleSelect ?: onClick) else onClick
+    val rowLongClick: (() -> Unit)? = if (selectMode) null else onLongClick
+    if (rowLongClick == null) {
         Row(
             Modifier
                 .fillMaxWidth()
-                .clickable(onClick = onClick)
+                .clickable(onClick = rowClick)
                 .padding(horizontal = 12.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            if (selectMode) {
+                SelectBox(selected = selected)
+                Spacer(Modifier.width(8.dp))
+            }
             TrackRowContent(index, track, trailing, isCurrent, currentPaused)
         }
     } else {
@@ -163,7 +181,7 @@ fun TrackRow(
             Row(
                 Modifier
                     .weight(1f)
-                    .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+                    .combinedClickable(onClick = rowClick, onLongClick = rowLongClick)
                     .padding(horizontal = 12.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -171,6 +189,18 @@ fun TrackRow(
             }
         }
     }
+}
+
+/** 选区勾选框(歌单批量 2026-12-07):20dp 直角方框、1dp ink 边框,选中 ink 实心(黑白灰铁律,禁 Material 对勾)。 */
+@Composable
+private fun SelectBox(selected: Boolean) {
+    val c = MplayerTheme.colors
+    Box(
+        Modifier
+            .size(20.dp)
+            .background(if (selected) c.ink else c.paper)
+            .border(width = 1.dp, color = c.ink),
+    )
 }
 
 /** 行内容主体(序号/播放指示符 + 标题/艺术家 + 时长 + trailing),供普通/长按两形态复用;RowScope 内调用。 */
