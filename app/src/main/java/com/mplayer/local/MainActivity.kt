@@ -44,6 +44,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 
+/** 批量加入请求(歌单批量 2026-12-07):trackIds + 完成回调;onFinished(added, existed) 的续接语义
+ *  (退选区 / 清勾不退)由调用点闭包表达,MainActivity 零特判(评审 C2)。 */
+private data class BatchAddRequest(val trackIds: List<Long>, val onFinished: (Int, Int) -> Unit)
+
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -95,6 +99,19 @@ class MainActivity : ComponentActivity() {
                 var addSheetTrack by remember { mutableStateOf<TrackEntity?>(null) }
                 fun showAddedToast(name: String) {
                     Toast.makeText(toastContext, "已加入〈$name〉", Toast.LENGTH_SHORT).show()
+                }
+                // 批量加入弹层托管(歌单批量 2026-12-07):与单曲 addSheetTrack 并行、天然互斥
+                // (选区禁滑出 → addSheetTrack 不可能同时置位);单曲链路代码零改动
+                var addSheetTracks by remember { mutableStateOf<BatchAddRequest?>(null) }
+                var batchWriting by remember { mutableStateOf(false) } // 批量写入态:下发两 Screen 供动作键禁用(S3)
+                fun showBatchToast(added: Int, existed: Int, name: String) {
+                    // toast 三分支(评审 D3 硬性契约):全重复不能说「已加入 0 首」
+                    val msg = when {
+                        existed == 0 -> "已加入 $added 首到〈$name〉"
+                        added == 0 -> "〈$name〉已包含所选 ${added + existed} 首"
+                        else -> "已加入 $added 首，$existed 首已存在"
+                    }
+                    Toast.makeText(toastContext, msg, Toast.LENGTH_SHORT).show()
                 }
                 // 播放页入口反查(评审 C2 方案 b):currentUri → findByUri(sourceUri 唯一索引);
                 // 本地曲 currentUri=sourceUri 精确命中(歌词链路 lookupTrackInfo 先例);在线伪 uri 查不到→null;
@@ -156,6 +173,10 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
+                // 迷你条可见性单点判定(M7):MiniPlayerBar 渲染与选区底栏避让共用,防判定漂移
+                val miniBarVisible = route != Route.NowPlaying && route != Route.QueueEditor &&
+                    (playback.title != null || playback.queueSize > 0)
+
                 // background 在 safeDrawingPadding 之前:系统栏区域铺纸色,内容整体避让状态栏/手势区/刘海
                 Box(Modifier.fillMaxSize().background(MplayerTheme.colors.paper).safeDrawingPadding()) {
                     when (route) {
@@ -168,6 +189,11 @@ class MainActivity : ComponentActivity() {
                             onPlaySource = { tracks, index -> controller.playSourceTracks(tracks, index) },
                             playback = playback,
                             onAddToPlaylist = { track -> addSheetTrack = track },
+                            miniBarVisible = miniBarVisible,
+                            batchWriting = batchWriting,
+                            onBatchAddToPlaylist = { ids, onFinished ->
+                                addSheetTracks = BatchAddRequest(ids, onFinished)
+                            },
                         )
 
                         Route.NowPlaying -> NowPlayingScreen(
@@ -206,14 +232,17 @@ class MainActivity : ComponentActivity() {
                             onBack = { navigator.back() },
                             onPlayTrack = { tracks, index -> controller.playTracks(tracks, index) },
                             playback = playback,
+                            miniBarVisible = miniBarVisible,
+                            batchWriting = batchWriting,
+                            onBatchAddToPlaylist = { ids, onFinished ->
+                                addSheetTracks = BatchAddRequest(ids, onFinished)
+                            },
                         )
                     }
 
                     // 全局迷你播放条:曲库/歌单详情页显示(播放页/队列页自带上下文,不重复)。
                     // 恢复暂停态(无元数据)时也显示,保证断点续播入口(M1 I2;M2 上提到根布局覆盖详情页)
-                    if (route != Route.NowPlaying && route != Route.QueueEditor &&
-                        (playback.title != null || playback.queueSize > 0)
-                    ) {
+                    if (miniBarVisible) {
                         MiniPlayerBar(
                             title = playback.title ?: "—",
                             artist = playback.artist,
@@ -245,6 +274,33 @@ class MainActivity : ComponentActivity() {
                                 }
                             },
                             onDismiss = { addSheetTrack = null },
+                        )
+                    }
+
+                    // 批量「添加到歌单」弹层(歌单批量 2026-12-07):与单曲同一哑组件、同一托管范式;
+                    // 点选即关层开写,SelectionBar 显示[写入中…](S3),完成后 toast+onFinished 续接
+                    addSheetTracks?.let { req ->
+                        AddToPlaylistSheet(
+                            playlists = playlists,
+                            onPick = { playlist ->
+                                batchWriting = true
+                                addSheetTracks = null // 关层即写:操作栏接棒展示写入态
+                                playlistsModel.addTracksAsync(playlist.id, req.trackIds) { added, existed ->
+                                    batchWriting = false
+                                    showBatchToast(added, existed, playlist.name)
+                                    req.onFinished(added, existed)
+                                }
+                            },
+                            onCreateAndAdd = { name ->
+                                batchWriting = true
+                                addSheetTracks = null
+                                playlistsModel.createEmptyAndAddTracksAsync(name, req.trackIds) { added, existed ->
+                                    batchWriting = false
+                                    showBatchToast(added, existed, name) // 新建场景 toast 用输入名(对齐单曲 I3)
+                                    req.onFinished(added, existed)
+                                }
+                            },
+                            onDismiss = { addSheetTracks = null }, // 逃逸不退选区:勾选保留,可改主意再点
                         )
                     }
                 }

@@ -42,6 +42,8 @@ import com.mplayer.local.ui.theme.MplayerType
  *
  * 结构:标题 + 歌单列表(点选即 [onPick]) + 空态引导文案 + 底部常驻新建行
  * ([onCreateAndAdd] 收名字 trim 值;成功后行为——toast/关层/不跳转——由调用方负责,收歌流不跳页)。
+ *
+ * 按「每次出现即新建」假设编写(remember 无 key,组合销毁即重置),勿改为常驻组合+参数显隐(终审 Minor 3)。
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -54,6 +56,8 @@ fun AddToPlaylistSheet(
     val c = MplayerTheme.colors
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var newName by remember { mutableStateOf("") }
+    // 提交态防抖(终审 Minor 1):同帧双击会走过期点击处理器重复建单,一票否决
+    var creating by remember { mutableStateOf(false) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -120,8 +124,12 @@ fun AddToPlaylistSheet(
                     color = c.ink,
                     enabled = newName.isNotBlank(),
                     onClick = {
-                        onCreateAndAdd(newName.trim())
-                        newName = "" // 清输入框;关层由调用方在写入成功回调后执行
+                        // 防抖(终审 Minor 1):批量场景重复建单 = 重复 toast,首帧即封死
+                        if (!creating) {
+                            creating = true
+                            onCreateAndAdd(newName.trim())
+                            newName = "" // 清输入框;关层由调用方在写入成功回调后执行
+                        }
                     },
                     modifier = Modifier.padding(start = 12.dp),
                 )
