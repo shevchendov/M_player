@@ -160,4 +160,24 @@ class PlaylistDaoTest {
         model.enqueue(pid)
         assertTrue(captured.isEmpty())
     }
+
+    @Test
+    fun add_tracks_reports_counts_and_appends_new_only_in_order() = runTest {
+        val tracks = insertTracks(3)
+        val pid = playlistWithEntries(listOf(tracks[0].id))
+        val (added, existed) = vm().addTracks(pid, listOf(tracks[0].id, tracks[1].id, tracks[2].id))
+        assertEquals(2, added)   // t1 t2 新增
+        assertEquals(1, existed) // t0 已存在
+        val rows = db.playlistEntryDao().entriesFor(pid)
+        assertEquals(listOf(tracks[0].id, tracks[1].id, tracks[2].id), rows.map { it.trackId })
+        assertEquals(listOf(0, 1, 2), rows.map { it.position }) // 连续追加,不动既有
+    }
+
+    @Test
+    fun remove_tracks_deletes_only_given() = runTest {
+        val tracks = insertTracks(3)
+        val pid = playlistWithEntries(tracks.map { it.id })
+        vm().removeTracks(pid, listOf(tracks[0].id, tracks[2].id))
+        assertEquals(listOf(tracks[1].id), db.playlistEntryDao().entriesFor(pid).map { it.trackId })
+    }
 }

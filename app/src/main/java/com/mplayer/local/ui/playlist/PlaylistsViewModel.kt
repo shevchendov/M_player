@@ -93,6 +93,51 @@ class PlaylistsViewModel(
         viewModelScope.launch { entryDao.delete(playlistId, trackId) } // 剩余 position 保留空洞
     }
 
+    /**
+     * 批量追加:单遍查重+连续追加,返回 (新增数, 已存在数)——批量 toast 三分支的数据来源。
+     * 口径(评审 D3/技术评审点9):added = trackIds 中不在现有条目的数量,existed = size - added;
+     * 追加 position 从 max+1 连续递增(对齐 addTrack);输入不重复(乐库选区是 id 集合,详情页 PK 保证)。
+     * insertAll 单调用 Room 原子写;REPLACE 冲突副作用:预过滤后并发漏网会删旧插新移动 position(自用可接受)。
+     */
+    suspend fun addTracks(playlistId: Long, trackIds: List<Long>): Pair<Int, Int> {
+        val entries = entryDao.entriesFor(playlistId)
+        val existingIds = entries.map { it.trackId }.toSet()
+        val newIds = trackIds.filter { it !in existingIds }
+        if (newIds.isNotEmpty()) {
+            val start = (entries.maxOfOrNull { it.position } ?: -1) + 1
+            entryDao.insertAll(newIds.mapIndexed { i, tid -> PlaylistEntryEntity(playlistId, tid, start + i) })
+        }
+        return newIds.size to (trackIds.size - newIds.size)
+    }
+
+    /** 批量移出条目(曲留乐库);剩余 position 保留空洞(对齐 removeEntry)。 */
+    suspend fun removeTracks(playlistId: Long, trackIds: List<Long>) {
+        trackIds.forEach { entryDao.delete(playlistId, it) }
+    }
+
+    /** UI 用异步包装:批量追加,完成后回调(added, existed)(评审 M3:对齐 addToPlaylistAsync 先例)。 */
+    fun addTracksAsync(playlistId: Long, trackIds: List<Long>, onDone: (Int, Int) -> Unit = { _, _ -> }) {
+        viewModelScope.launch {
+            val (added, existed) = addTracks(playlistId, trackIds)
+            onDone(added, existed)
+        }
+    }
+
+    /** UI 用异步包装:批量移出,完成后回调。 */
+    fun removeTracksAsync(playlistId: Long, trackIds: List<Long>, onDone: () -> Unit = {}) {
+        viewModelScope.launch { removeTracks(playlistId, trackIds); onDone() }
+    }
+
+    /** UI 用异步包装:新建空歌单并批量加入(弹层「+新建并加入」批量版);单协程保「加完才 toast/关层」时序。 */
+    fun createEmptyAndAddTracksAsync(name: String, trackIds: List<Long>, onDone: (Int, Int) -> Unit = { _, _ -> }) {
+        if (name.isBlank()) return
+        viewModelScope.launch {
+            val id = createEmpty(name.trim())
+            val (added, existed) = addTracks(id, trackIds)
+            onDone(added, existed)
+        }
+    }
+
     /** 整表加入队列(按 position 序);空歌单 no-op。 */
     suspend fun enqueue(playlistId: Long) {
         val tracks = entryDao.entriesWithTracks(playlistId).first().mapNotNull { it.track }
