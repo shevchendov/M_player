@@ -75,6 +75,14 @@ fun queueDisplayTitle(title: String?, uri: String?): String {
     return if (uri != null && uri.startsWith(ONLINE_URI_PREFIX)) "[在线] $base" else base
 }
 
+/**
+ * 曲库/歌单行是否当前播放曲(高亮判定):currentUri 与行 sourceUri 同源
+ * (playTracks 以 sourceUri 建 MediaItem,syncState 回读 toString),字符串精确相等即匹配;
+ * 守卫 currentUri 空/blank(未播放、清队列后),在线伪 uri(mplayer-src://…)与本地行恒不等。
+ */
+fun PlaybackUiState.isCurrentTrack(sourceUri: String?): Boolean =
+    !currentUri.isNullOrBlank() && currentUri == sourceUri
+
 /** 越界钳制纯函数:move/remove 守卫复用(越界 no-op 不抛)。 */
 fun validIndex(index: Int, count: Int): Boolean = index in 0 until count
 
