@@ -125,6 +125,8 @@ fun LibraryScreen(
     onOpenSettings: () -> Unit = {},
     onPlaySource: (List<SourceTrack>, Int) -> Unit = { _, _ -> },
     playback: PlaybackUiState = PlaybackUiState(),
+    // 「+歌单」入口(添加到歌单 2026-12-07):null(默认)= 滑出区仅删除,零变化
+    onAddToPlaylist: ((TrackEntity) -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val model: LibraryViewModel = viewModel(initializer = {
@@ -237,6 +239,7 @@ fun LibraryScreen(
                     onPlayTrack = onPlayTrack,
                     onSongFileDeleted = model::onSongFileDeleted,
                     playback = playback,
+                    onAddToPlaylist = onAddToPlaylist,
                 )
             } else {
             // Tab 行(下划线式选中态,设计 §6);横向可滚动防窄屏/大字体溢出(终审 M9)
@@ -301,6 +304,7 @@ fun LibraryScreen(
                                             onPlayTrack = onPlayTrack,
                                             onSongFileDeleted = model::onSongFileDeleted,
                                             playback = playback,
+                                            onAddToPlaylist = onAddToPlaylist,
                                         )
                                     } else {
                                         // 一级页:分组列表
@@ -342,6 +346,7 @@ fun LibraryScreen(
                                             onSongFileDeleted = model::onSongFileDeleted,
                                             playback = playback,
                                             locatePlaying = true,
+                                            onAddToPlaylist = onAddToPlaylist,
                                         )
                                     }
                                 }
@@ -387,6 +392,8 @@ private fun LibrarySongList(
     onSongFileDeleted: (Long) -> Unit,
     playback: PlaybackUiState,
     locatePlaying: Boolean = false,
+    // 「+歌单」回调(添加到歌单 2026-12-07):null(默认)= 仅删除按钮;非 null 时行滑出区双按钮
+    onAddToPlaylist: ((TrackEntity) -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -500,6 +507,13 @@ private fun LibrarySongList(
                     onLongClick = { revealedKey = rowKey },
                     revealed = revealedKey == rowKey,
                     onDelete = { deleteTrack(track) },
+                    onAddToPlaylist = onAddToPlaylist?.let { handler ->
+                        {
+                            // 评审 I1:先收起本行滑出再上抛(弹层关闭后行不残留展开态;先例:删除按钮)
+                            revealedKey = null
+                            handler(track)
+                        }
+                    },
                     isCurrent = playback.isCurrentTrack(track.sourceUri),
                     currentPaused = !playback.isPlaying,
                 )
@@ -518,6 +532,7 @@ private fun GroupTrackListPane(
     onPlayTrack: (List<TrackEntity>, Int) -> Unit,
     onSongFileDeleted: (Long) -> Unit,
     playback: PlaybackUiState,
+    onAddToPlaylist: ((TrackEntity) -> Unit)? = null,
 ) {
     val c = MplayerTheme.colors
     if (tracks.isEmpty()) {
@@ -538,7 +553,7 @@ private fun GroupTrackListPane(
             Text(text = groupName, style = MplayerType.screenTitle, color = c.ink)
         }
         HorizontalRule()
-        LibrarySongList(tracks, onPlayTrack, onSongFileDeleted, playback, locatePlaying = true)
+        LibrarySongList(tracks, onPlayTrack, onSongFileDeleted, playback, locatePlaying = true, onAddToPlaylist = onAddToPlaylist)
     }
 }
 
@@ -551,6 +566,7 @@ private fun SearchPane(
     onPlayTrack: (List<TrackEntity>, Int) -> Unit,
     onSongFileDeleted: (Long) -> Unit,
     playback: PlaybackUiState,
+    onAddToPlaylist: ((TrackEntity) -> Unit)? = null,
 ) {
     val c = MplayerTheme.colors
     var query by remember { mutableStateOf("") }
@@ -583,7 +599,7 @@ private fun SearchPane(
         if (tracks.isEmpty()) {
             PaneMessage("无匹配结果")
         } else {
-            LibrarySongList(tracks, onPlayTrack, onSongFileDeleted, playback)
+            LibrarySongList(tracks, onPlayTrack, onSongFileDeleted, playback, onAddToPlaylist = onAddToPlaylist)
         }
     }
 }

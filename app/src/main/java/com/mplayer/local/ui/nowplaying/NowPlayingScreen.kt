@@ -60,6 +60,8 @@ fun NowPlayingScreen(
     lookupDataPath: suspend (uri: String) -> Pair<String, String?>?,
     onBack: () -> Unit,
     onOpenQueue: () -> Unit = {},
+    // 「+ 歌单」入口(添加到歌单 2026-12-07):仅本地曲;null(在线曲/无播放)不显示键
+    onAddToPlaylist: (() -> Unit)? = null,
     // 在线歌词链(M3 Task 5,最后一级);null 或未接线 → 在线曲显示 暂无歌词
     onlineLyrics: (suspend (uri: String) -> Lyrics?)? = null,
 ) {
@@ -95,24 +97,34 @@ fun NowPlayingScreen(
         Modifier.fillMaxSize().padding(16.dp),
         verticalArrangement = Arrangement.SpaceBetween,
     ) {
-        // 顶栏:返回 + 队列编辑入口(Task 9 接线);48dp 热区,无水波纹风格
-        Row(
-            Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
+        // 顶栏:返回(左) / [+ 歌单](中,仅本地曲) / 队列编辑(右);Box 三层对齐(评审 M1):
+        // 左右贴边、中键绝对居中,不依赖 SpaceBetween 三键的左右等宽假设;48dp 热区,无水波纹风格
+        Box(Modifier.fillMaxWidth()) {
             TapText(
                 text = "←",
                 style = MplayerType.screenTitle,
                 color = c.ink,
                 onClick = onBack,
                 indication = null,
+                modifier = Modifier.align(Alignment.CenterStart),
             )
+            if (onAddToPlaylist != null) {
+                TapText(
+                    text = "[+ 歌单]",
+                    style = MplayerType.screenTitle,
+                    color = c.ink,
+                    onClick = onAddToPlaylist,
+                    indication = null,
+                    modifier = Modifier.align(Alignment.Center),
+                )
+            }
             TapText(
                 text = "≡",
                 style = MplayerType.screenTitle,
                 color = c.ink,
                 onClick = onOpenQueue,
                 indication = null,
+                modifier = Modifier.align(Alignment.CenterEnd),
             )
         }
 

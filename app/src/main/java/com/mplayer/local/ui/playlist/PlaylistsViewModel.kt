@@ -71,6 +71,24 @@ class PlaylistsViewModel(
         entryDao.insertAll(listOf(PlaylistEntryEntity(playlistId, trackId, next)))
     }
 
+    /** UI 用异步包装:追加单曲,完成后回调(添加到歌单弹层 toast+关层;评审 C1:addTrack 是 suspend,UI 不能直调)。 */
+    fun addToPlaylistAsync(playlistId: Long, trackId: Long, onDone: () -> Unit = {}) {
+        viewModelScope.launch {
+            addTrack(playlistId, trackId)
+            onDone()
+        }
+    }
+
+    /** UI 用异步包装:新建空歌单并加入单曲(弹层「+新建并加入」),完成后回调——单协程保证「加完才 toast/关层」时序。 */
+    fun createEmptyAndAddAsync(name: String, trackId: Long, onDone: () -> Unit = {}) {
+        if (name.isBlank()) return
+        viewModelScope.launch {
+            val id = createEmpty(name.trim())
+            addTrack(id, trackId)
+            onDone()
+        }
+    }
+
     fun removeEntry(playlistId: Long, trackId: Long) {
         viewModelScope.launch { entryDao.delete(playlistId, trackId) } // 剩余 position 保留空洞
     }

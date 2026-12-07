@@ -1,6 +1,7 @@
 package com.mplayer.local
 
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -13,20 +14,26 @@ import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.mplayer.local.lyrics.LyricsResolver
 import com.mplayer.local.lyrics.OnlineLyrics
 import com.mplayer.local.playback.PlaybackController
+import com.mplayer.local.data.db.TrackEntity
 import com.mplayer.local.data.source.HttpUrlTransport
+import com.mplayer.local.data.source.OnlineTrackId
 import com.mplayer.local.ui.components.MiniPlayerBar
 import com.mplayer.local.ui.library.LibraryScreen
 import com.mplayer.local.ui.nav.Navigator
 import com.mplayer.local.ui.nav.Route
 import com.mplayer.local.ui.nowplaying.NowPlayingScreen
+import com.mplayer.local.ui.playlist.AddToPlaylistSheet
 import com.mplayer.local.ui.playlist.PlaylistDetailScreen
 import com.mplayer.local.ui.playlist.PlaylistsViewModel
 import com.mplayer.local.ui.queue.QueueScreen
@@ -78,6 +85,28 @@ class MainActivity : ComponentActivity() {
                     )
                 })
                 val playlists by playlistsModel.playlists.collectAsStateWithLifecycle(initialValue = emptyList())
+
+                // 「添加到歌单」弹层托管(2026-12-07):addSheetTrack=被操作目标曲,非空渲染唯一弹层实例;
+                // 乐库滑出与播放页顶栏两入口都只 set 此状态(设计修订:单点托管,勿各 Screen 自持)。
+                // remember 非 saveable:旋转关弹层,自用可接受(评审 M2 备注)
+                val toastContext = LocalContext.current
+                var addSheetTrack by remember { mutableStateOf<TrackEntity?>(null) }
+                fun showAddedToast(name: String) {
+                    Toast.makeText(toastContext, "已加入〈$name〉", Toast.LENGTH_SHORT).show()
+                }
+                // 播放页入口反查(评审 C2 方案 b):currentUri → findByUri(sourceUri 唯一索引);
+                // 本地曲 currentUri=sourceUri 精确命中(歌词链路 lookupTrackInfo 先例);在线伪 uri 查不到→null;
+                // 杀进程恢复 currentUri 来自快照 uri → 天然命中(播放/快照/恢复链路零改动)
+                var nowPlayingTrack by remember { mutableStateOf<TrackEntity?>(null) }
+                val nowPlayingLocalUri = playback.currentUri
+                    ?.takeUnless { it.startsWith(OnlineTrackId.URI_SCHEME + ":") }
+                LaunchedEffect(nowPlayingLocalUri) {
+                    nowPlayingTrack = nowPlayingLocalUri?.let { uri ->
+                        runCatching {
+                            ServiceLocator.database(applicationContext).trackDao().findByUri(uri)
+                        }.getOrNull()
+                    }
+                }
 
                 // 设置页 VM(M3 Task 7):音源配置读写 + 测试连接;配置保存后失效在线直链缓存
                 val settingsModel: SettingsViewModel = viewModel(initializer = {
@@ -136,6 +165,7 @@ class MainActivity : ComponentActivity() {
                             // 在线曲目入队播放(M3 Task 8):零网络,直链播放期再解析
                             onPlaySource = { tracks, index -> controller.playSourceTracks(tracks, index) },
                             playback = playback,
+                            onAddToPlaylist = { track -> addSheetTrack = track },
                         )
 
                         Route.NowPlaying -> NowPlayingScreen(
@@ -145,6 +175,13 @@ class MainActivity : ComponentActivity() {
                             lookupDataPath = lookupTrackInfo,
                             onBack = { navigator.back() },
                             onOpenQueue = { navigator.open(Route.QueueEditor) },
+                            // [+ 歌单] 显隐同步判定(评审 C2 方案 b):currentUri 非在线前缀即显示,
+                            // 不等反查完成(避免异步闪烁);点按瞬间反查未完成为 no-op(单行唯一索引查询,亚毫秒级)
+                            onAddToPlaylist = if (nowPlayingLocalUri != null) {
+                                { addSheetTrack = nowPlayingTrack }
+                            } else {
+                                null
+                            },
                             onlineLyrics = { uri -> onlineLyricsResolver.resolve(uri) },
                         )
 
@@ -183,6 +220,29 @@ class MainActivity : ComponentActivity() {
                             onSkipNext = { controller.next() },
                             onOpen = { navigator.open(Route.NowPlaying) },
                             modifier = Modifier.align(Alignment.BottomCenter),
+                        )
+                    }
+
+                    // 「添加到歌单」弹层(2026-12-07):MainActivity 统一托管的唯一实例;
+                    // ModalBottomSheet 自持窗口覆盖层,组合内位置不影响覆盖范围
+                    addSheetTrack?.let { track ->
+                        AddToPlaylistSheet(
+                            playlists = playlists,
+                            onPick = { playlist ->
+                                playlistsModel.addToPlaylistAsync(playlist.id, track.id) {
+                                    showAddedToast(playlist.name)
+                                    addSheetTrack = null
+                                }
+                            },
+                            onCreateAndAdd = { name ->
+                                // 评审 I3:toast 用输入框名字(createEmpty 回调只回 pid,Room Flow 异步发射拿不到)
+                                // 评审缺陷 3:留原地不跳详情页(收歌流不被跳转打断)
+                                playlistsModel.createEmptyAndAddAsync(name, track.id) {
+                                    showAddedToast(name)
+                                    addSheetTrack = null
+                                }
+                            },
+                            onDismiss = { addSheetTrack = null },
                         )
                     }
                 }
