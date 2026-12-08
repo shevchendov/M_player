@@ -16,7 +16,7 @@ import kotlinx.coroutines.launch
 
 /**
  * 播放列表管理(spec F2):
- * 新建(空/全部加入)、改名、删除(CASCADE)、增删条目、整表加入队列。
+ * 新建(空,创建重构 2026-12-08 下线「全部加入」)、改名、删除(CASCADE)、增删条目、整表加入队列。
  * enqueueAll 注入:Task 6 接 PlaybackController.enqueueAll 前,UI 侧临时以「从头播放」等价注入。
  */
 class PlaylistsViewModel(
