@@ -40,6 +40,7 @@ import com.mplayer.local.ui.components.MinTouchSize
 import com.mplayer.local.ui.components.MplayerTextField
 import com.mplayer.local.ui.components.PauseIcon
 import com.mplayer.local.ui.components.PlayIcon
+import com.mplayer.local.ui.components.RevealAction
 import com.mplayer.local.ui.components.RevealableRow
 import com.mplayer.local.ui.components.TapText
 import com.mplayer.local.ui.theme.HorizontalRule
@@ -476,7 +477,7 @@ private fun OnlineTrackRow(
             verticalAlignment = Alignment.CenterVertically,
         ) { content() }
     } else {
-        RevealableRow(revealed = revealed, onDelete = onDelete) {
+        RevealableRow(revealed = revealed, actions = listOf(RevealAction("删除", onDelete))) {
             Row(
                 Modifier
                     .weight(1f)
@@ -530,7 +531,7 @@ private fun OnlineEntryRow(
             verticalAlignment = Alignment.CenterVertically,
         ) { content() }
     } else {
-        RevealableRow(revealed = revealed, onDelete = onDelete) {
+        RevealableRow(revealed = revealed, actions = listOf(RevealAction("删除", onDelete))) {
             Row(
                 Modifier
                     .weight(1f)

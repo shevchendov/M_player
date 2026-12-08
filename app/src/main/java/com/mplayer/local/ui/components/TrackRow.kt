@@ -49,18 +49,19 @@ fun progressFraction(positionMs: Long, durationMs: Long): Float {
 /** 长按删除按钮宽度:64dp 热区(行高经 IntrinsicSize 对齐内容,≥48dp 移动端标准)。 */
 private val REVEAL_BUTTON_WIDTH = 64.dp
 
+/** 滑出区单个操作:(label, onClick) 有序对;**破坏类动作恒居列表尾**(=最右缘,空间语义「越右越破坏」)。 */
+data class RevealAction(val label: String, val onClick: () -> Unit)
+
 /**
- * 长按删除行容器(Round B 统一手势;按钮居**行右缘**):包裹歌曲行内容,行处于展开态时
+ * 长按滑出操作行容器(Round B 统一手势;按钮居**行右缘**):包裹行内容,行处于展开态时
  * **右侧滑出**操作按钮(行内,不跳页),点按钮执行对应操作;未展开时零占位,行内容保持原布局。
  *
  * - [revealed] = 本行是否展开;同一列表同时只允许一行展开(调用方以 pane 级
  *   `revealedKey` 键控,展开另一行前先收起上一行);
- * - [onDelete] = 删除按钮点按回调(执行删除 + 收起由调用方负责);
- * - [onAddToPlaylist] = 可选「+歌单」按钮回调(添加到歌单 2026-12-07):非 null 时滑出区
- *   渲染双按钮并排(「+歌单」「删除」各 64dp),null(默认)时维持单按钮零变化;
- *   「删除」恒居最右缘(与既有单按钮位置一致,零肌肉记忆迁移),「+歌单」居其左;
+ * - [actions] = 滑出按钮集(2026-12-08 actions 化,rule of three:乐库/在线/歌单三消费方):
+ *   渲染顺序 = 列表顺序,破坏类动作(删除/移出)恒居列表尾——最右缘空间语义不变;
  * - 长按手势**不在本容器** —— 由调用方挂在行内容上(`combinedClickable`),且仅对有
- *   可删产物的行提供(乐库歌曲行/在线已下载行;⬇ 行无物可删、目录行无文件语义);
+ *   可操作产物的行提供;
  * - [content] = 原行内容:在容器 Row 内占 `weight(1f)`,宽度被按钮挤压即「滑出」动画
  *   (内容向左让位,按钮自右缘向左展开 —— expandFrom/shrinkTowards 均 End)。
  *
@@ -69,9 +70,8 @@ private val REVEAL_BUTTON_WIDTH = 64.dp
 @Composable
 fun RevealableRow(
     revealed: Boolean,
-    onDelete: () -> Unit,
+    actions: List<RevealAction>,
     modifier: Modifier = Modifier,
-    onAddToPlaylist: (() -> Unit)? = null,
     content: @Composable RowScope.() -> Unit,
 ) {
     // IntrinsicSize.Min:按钮高度与行内容一致(内容行自带 10dp 上下 padding,热区 ≥48dp)
@@ -89,10 +89,7 @@ fun RevealableRow(
             exit = shrinkHorizontally(shrinkTowards = Alignment.End) + fadeOut(),
         ) {
             Row {
-                if (onAddToPlaylist != null) {
-                    RevealButton(label = "+歌单", onClick = onAddToPlaylist)
-                }
-                RevealButton(label = "删除", onClick = onDelete)
+                actions.forEach { RevealButton(label = it.label, onClick = it.onClick) }
             }
         }
     }
@@ -118,11 +115,14 @@ private fun RevealButton(label: String, onClick: () -> Unit) {
 /**
  * 曲目行:序号 标题 艺术家 时长(纯文字,设计 F1);trailing 供歌单详情等附加操作。
  *
- * Round B 长按删除(可选,默认关闭 —— 歌单详情等「列表」场景不启用,歌单记录 ≠ 歌曲文件):
+ * Round B 长按滑出(可选,默认关闭):
  * - [onLongClick] 非 null → 行改挂 `combinedClickable`(点按 = [onClick],长按 = 展开);
- *   行被 [RevealableRow] 包裹,[revealed] 时右侧滑出「删除」按钮;
+ *   行被 [RevealableRow] 包裹,[revealed] 时右侧滑出操作按钮;
  * - [onAddToPlaylist] 可选透传(添加到歌单 2026-12-07):非 null 时滑出区多一枚「+歌单」按钮
  *   (删除恒居最右缘);null(默认)单按钮零变化;
+ * - [deleteLabel] = 删除位按钮文案(默认「删除」):歌单详情行传「移出」
+ *   (长按统一 2026-12-08 —— Round B「歌单详情不启用长按(歌单记录 ≠ 歌曲文件)」的旧裁决
+ *   由用户拍板反转,理由 = 全局手势统一,spec A2);
  * - 展开行的收起语义由调用方实现(推荐最小集,见 LibrarySongList/OnlinePane KDoc):
  *   行体点按仅收起不触发播放、长按别行切换、滚动收起、点删除执行并收起;
  * - [onLongClick] null(默认)→ 原纯点按行,零行为变化。
@@ -149,6 +149,7 @@ fun TrackRow(
     onLongClick: (() -> Unit)? = null,
     revealed: Boolean = false,
     onDelete: (() -> Unit)? = null,
+    deleteLabel: String = "删除",
     onAddToPlaylist: (() -> Unit)? = null,
     isCurrent: Boolean = false,
     currentPaused: Boolean = false,
@@ -176,8 +177,14 @@ fun TrackRow(
             TrackRowContent(index, track, trailing, isCurrent, currentPaused)
         }
     } else {
-        checkNotNull(onDelete) { "长按展开的行必须提供 onDelete(否则按钮无意义)" }
-        RevealableRow(revealed = revealed, onDelete = onDelete, onAddToPlaylist = onAddToPlaylist) {
+        // 具名局部值收口可空回调(Kotlin 智能转换限制 Ruling),再构造 actions 破坏类居尾
+        val onDeleteNN = checkNotNull(onDelete) { "长按展开的行必须提供 onDelete(否则按钮无意义)" }
+        val addToPlaylist = onAddToPlaylist
+        val revealActions = buildList {
+            if (addToPlaylist != null) add(RevealAction("+歌单", addToPlaylist))
+            add(RevealAction(deleteLabel, onDeleteNN))
+        }
+        RevealableRow(revealed = revealed, actions = revealActions) {
             Row(
                 Modifier
                     .weight(1f)
