@@ -51,9 +51,11 @@ fun PlaylistsScreen(
     // 删除二次确认(终审 M7):第一次点击变 [确认删除?],再点才真删
     var confirmDeleteId by remember { mutableStateOf<Long?>(null) }
 
-    var newName by remember { mutableStateOf("") }
     var editingId by remember { mutableStateOf<Long?>(null) }
     var editName by remember { mutableStateOf("") }
+
+    // 创建歌单弹层(创建重构 2026-12-08,R2 本地托管 A2 豁免第 3 次):单入口,窗口自持
+    var sheetOpen by remember { mutableStateOf(false) }
 
     // 长按滑出(长按统一 2026-12-08,R1/R4):pane 级单行展开,键 = playlist.id;
     // 收起契约对齐乐库:点展开行仅收起 / 滚动收起 / 背景点按收起 / 改名行激活收起
@@ -72,40 +74,16 @@ fun PlaylistsScreen(
                 indication = null,
             ) { revealedKey = null },
     ) {
+        // R1:头部收敛为一颗创建键(原输入框+两键两行移除;[全部加入] 全链下线 R3)
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            MplayerTextField(
-                value = newName,
-                onValueChange = { newName = it },
-                placeholder = {
-                    Text(text = "输入歌单名", style = MplayerType.sectionTab, color = c.inkDim)
-                },
-                modifier = Modifier.weight(1f),
-            )
-        }
-        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
             TapText(
-                text = "[+空歌单]",
+                text = "[新建歌单]",
                 style = MplayerType.sectionTab,
                 color = c.ink,
-                enabled = newName.isNotBlank(),
-                onClick = {
-                    model.createEmptyAsync(newName.trim()) { onOpenPlaylist(it) }
-                    newName = ""
-                },
-                modifier = Modifier.padding(end = 24.dp),
-            )
-            TapText(
-                text = "[全部加入]",
-                style = MplayerType.sectionTab,
-                color = c.ink,
-                enabled = newName.isNotBlank(),
-                onClick = {
-                    model.createWithAllTracksAsync(newName.trim()) { onOpenPlaylist(it) }
-                    newName = ""
-                },
+                onClick = { sheetOpen = true },
             )
         }
 
@@ -158,6 +136,17 @@ fun PlaylistsScreen(
                     }
                 }
             }
+        }
+
+        // 创建歌单弹层(R2):单入口本地托管;onCreate 收 trim 非空名,关层后创建+跳详情
+        if (sheetOpen) {
+            CreatePlaylistSheet(
+                onCreate = { name ->
+                    sheetOpen = false
+                    model.createEmptyAsync(name) { onOpenPlaylist(it) }
+                },
+                onDismiss = { sheetOpen = false },
+            )
         }
     }
 }

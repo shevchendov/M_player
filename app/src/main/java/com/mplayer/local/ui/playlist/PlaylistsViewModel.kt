@@ -56,11 +56,8 @@ class PlaylistsViewModel(
         viewModelScope.launch { onCreated(createEmpty(name.trim())) }
     }
 
-    /** UI 用异步包装:新建歌单并加入全部曲目,完成后回调。 */
-    fun createWithAllTracksAsync(name: String, onCreated: (Long) -> Unit = {}) {
-        if (name.isBlank()) return
-        viewModelScope.launch { onCreated(createWithAllTracks(name.trim())) }
-    }
+    // createWithAllTracksAsync 已删(创建重构 2026-12-08,spec R3/A3):UI 入口下线后 grep 零引用;
+    // suspend createWithAllTracks 保留(PlaylistDaoTest 两用例引用,死代码判定 Ruling:测试引用的留)
 
     fun rename(id: Long, name: String) {
         if (name.isBlank()) return
