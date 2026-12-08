@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -70,15 +71,17 @@ fun PlaylistDetailScreen(
 
     // 返回定位(R6/R7):进组合首次定位到正在播放的歌,之后切歌不跟随;
     // key 必含 tracks——从播放页返回时 currentUri 早已就绪而 entries Flow 首发稍晚,
-    // 仅 key currentUri 会在空列表首跑(索引 -1 不定位)且不再重触发 → 定位静默失效(复审 P0)
+    // 仅 key currentUri 会在空列表首跑(索引 -1 不定位)且不再重触发 → 定位静默失效(复审 P0);
+    // 首个非空列表即终判 located——正播不属本歌单(R7)时不等后续 currentUri 变化,
+    // 否则本页点播会触发定位把被点行强滚置顶(终审 M-1)
     val listState = rememberLazyListState()
     var located by remember { mutableStateOf(false) }
     LaunchedEffect(playback.currentUri, tracks) {
-        if (located) return@LaunchedEffect
+        if (located || tracks.isEmpty()) return@LaunchedEffect
+        located = true
         val i = currentTrackIndexIn(tracks, playback)
         if (i >= 0) {
             listState.scrollToItem(i)
-            located = true
         }
     }
 
@@ -135,12 +138,16 @@ fun PlaylistDetailScreen(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     if (!selectMode) {
-                        // R9:整行左段大热区([▶]+文字+N 首同热区);indication=null 对齐全页静默风格
+                        // R9:整行左段大热区([▶]+文字+N 首同热区);indication=null 对齐全页静默风格;
+                        // defaultMinSize 补垂直热区,与 TapText 48dp 等高消行内上下死区(终审 m-1)
                         Row(
-                            Modifier.weight(1f).clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null,
-                            ) { onPlayTrack(tracks, 0) },
+                            Modifier
+                                .weight(1f)
+                                .defaultMinSize(minHeight = 48.dp)
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null,
+                                ) { onPlayTrack(tracks, 0) },
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(text = "▶", style = MplayerType.screenTitle, color = c.ink)
