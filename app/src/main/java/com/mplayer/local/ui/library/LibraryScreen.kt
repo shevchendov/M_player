@@ -515,8 +515,11 @@ private fun RowScope.FilterActiveKey(
         )
         TapText(
             text = "[×]",
-            style = MplayerType.sectionTab,
+            // 放大易点(2026-12-08 验收反馈「× 难选到」):18sp Bold 现成字号;inkDim 灰保留次级定位
+            style = MplayerType.screenTitle,
             color = c.inkDim,
+            // 间距脱开歌单名热区(× 热区 48dp 较 36dp 字形左溢 6dp,12dp 间距留 6dp 净缓冲防误触弹层)
+            modifier = Modifier.padding(start = 12.dp),
             onClick = onClear,
         )
     }
