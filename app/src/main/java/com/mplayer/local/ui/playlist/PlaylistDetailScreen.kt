@@ -49,7 +49,7 @@ import com.mplayer.local.ui.theme.MplayerType
  * 播放全部(R1:替换队列从第一首播,跟随当前播放模式)、逐条试播、移出条目(position 保留空洞);
  * 批量选区(歌单批量 2026-12-07):[选择] 进选区 → 批量移出 / 加入其他歌单(范围 B);
  * 返回定位(R6/R7):进组合首次定位到正播的歌,切歌不跟随;
- * 加歌入口(加歌 2026-12-08):列表尾行弹选歌器(spec R1-R8,空歌单同样显示)。
+ * 加歌入口(加歌 2026-12-08):播放全部行右置 [加歌] 弹选歌器(spec R1-R8 修订,空歌单走空态入口)。
  */
 @Composable
 fun PlaylistDetailScreen(
@@ -179,6 +179,17 @@ fun PlaylistDetailScreen(
                         // R2:选区态左侧留白,仅右键 [全选]
                         Spacer(Modifier.weight(1f))
                     }
+                    // R1(2026-12-08 真机反馈修订):[加歌] 常驻播放全部行右置——原尾行方案在长歌单埋底,
+                    // 顶部零滚动;选区态隐藏(R1),与 [全选] 不同屏。宽度余量 3 倍(左段 539px/右缘 998px)
+                    if (!selectMode) {
+                        TapText(
+                            text = "[加歌]",
+                            style = MplayerType.sectionTab,
+                            color = c.ink,
+                            onClick = openPicker,
+                            modifier = Modifier.padding(end = 12.dp),
+                        )
+                    }
                     // M4:此处必有行(整行以 rows.isNotEmpty() 为门),[选择] 逻辑原样迁移自标题行
                     TapText(
                         text = if (selectMode) "[全选]" else "[选择]",
@@ -244,10 +255,6 @@ fun PlaylistDetailScreen(
                         )
                         HorizontalRule()
                     }
-                    // R1:加歌入口尾行(选区态隐藏);置于 itemsIndexed 之后,行索引零偏移(I4/验收9)
-                    if (!selectMode) {
-                        item { AddSongsEntry(onClick = openPicker) }
-                    }
                 }
             }
         }
@@ -311,8 +318,8 @@ fun PlaylistDetailScreen(
 }
 
 /**
- * 加歌入口行(R1):列表尾行与空歌单空态两处复用;直角文本键,黑白灰铁律;
- * indication=null 对齐全页静默风格,整行热区。
+ * 加歌入口行(R1,2026-12-08 修订):仅空歌单空态使用(非空歌单入口在播放全部行右置 [加歌]);
+ * 直角文本键,黑白灰铁律;indication=null 对齐全页静默风格,整行热区。
  */
 @Composable
 private fun AddSongsEntry(onClick: () -> Unit) {
