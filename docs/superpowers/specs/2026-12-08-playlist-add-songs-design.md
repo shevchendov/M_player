@@ -53,7 +53,7 @@
 
 | 文件 | 改动 |
 |---|---|
-| `ui/playlist/TrackPickerSheet.kt` | **新建**（搜索+多选+确认栏+已在置灰） |
+| `ui/playlist/TrackPickerSheet.kt` | **新建**（搜索+多选+确认栏+已在自动过滤） |
 | `ui/playlist/PlaylistDetailScreen.kt` | 尾行入口（两处复用）+ 弹层本地托管 + VM 调用 + KDoc |
 | `ui/playlist/PlaylistsViewModel.kt` | +1 方法 `libraryTracksAsync` |
 | MainActivity / 播放层 / DAO / Entity | **零改动**（无迁移、无新 Route、BackHandler 契约零触碰） |
