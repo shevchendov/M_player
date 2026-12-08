@@ -2,6 +2,8 @@ package com.mplayer.local.ui.playlist
 
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -19,7 +21,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -38,11 +39,10 @@ import com.mplayer.local.ui.components.TrackRow
 import com.mplayer.local.ui.theme.HorizontalRule
 import com.mplayer.local.ui.theme.MplayerTheme
 import com.mplayer.local.ui.theme.MplayerType
-import kotlinx.coroutines.launch
 
 /**
  * 歌单详情(设计 §6「列表」二级页):
- * 整表加入队列、逐条试播、移出条目(position 保留空洞);
+ * 播放全部(R1:替换队列从第一首播,跟随当前播放模式)、逐条试播、移出条目(position 保留空洞);
  * 批量选区(歌单批量 2026-12-07):[选择] 进选区 → 批量移出 / 加入其他歌单(范围 B)。
  */
 @Composable
@@ -59,7 +59,6 @@ fun PlaylistDetailScreen(
     onBatchAddToPlaylist: ((trackIds: List<Long>, onFinished: (Int, Int) -> Unit) -> Unit)? = null,
 ) {
     val entries by model.entriesWithTracks(playlistId).collectAsStateWithLifecycle(initialValue = emptyList())
-    val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val c = MplayerTheme.colors
     // track 与其 entry 配对后按下标遍历,点播索引与列表严格对齐(终审 M3)
@@ -104,23 +103,47 @@ fun PlaylistDetailScreen(
                     style = MplayerType.screenTitle,
                     color = c.ink,
                     modifier = Modifier.weight(1f),
-                    // M4:四元素头部防窄屏溢出
+                    // M4:两元素头部防窄屏溢出(播放全部改版 2026-12-08,[选择] 迁至播放全部行)
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                // S1:选区模式隐藏 [加入队列](四元素挤压;选区的心智是整理,不是播放)
-                if (!selectMode) {
-                    TapText(
-                        text = "[加入队列]",
-                        style = MplayerType.sectionTab,
-                        color = c.ink,
-                        onClick = {
-                            scope.launch { model.enqueue(playlistId) }
-                        },
-                    )
-                }
-                // M4:空歌单无 [选择] 键(无可选对象)
-                if (rows.isNotEmpty()) {
+            }
+            HorizontalRule()
+
+            // 播放全部行(R1/R3/R9/R10):整行左段可点=替换队列从第一首播,零播放层新代码;
+            // 选区态隐藏播放段仅留 [全选](R2,S1 同款:选区的心智是整理,不是播放);空歌单整行不渲染(R3)
+            if (rows.isNotEmpty()) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (!selectMode) {
+                        // R9:整行左段大热区([▶]+文字+N 首同热区);indication=null 对齐全页静默风格
+                        Row(
+                            Modifier.weight(1f).clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                            ) { onPlayTrack(tracks, 0) },
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(text = "▶", style = MplayerType.screenTitle, color = c.ink)
+                            Text(
+                                text = " 播放全部",
+                                style = MplayerType.trackTitle,
+                                color = c.ink,
+                                maxLines = 1,
+                            )
+                            Text(
+                                text = " · ${tracks.size} 首", // R10:可播曲目数,与播放行为一致
+                                style = MplayerType.sectionTab,
+                                color = c.inkDim,
+                            )
+                        }
+                    } else {
+                        // R2:选区态左侧留白,仅右键 [全选]
+                        Spacer(Modifier.weight(1f))
+                    }
+                    // M4:此处必有行(整行以 rows.isNotEmpty() 为门),[选择] 逻辑原样迁移自标题行
                     TapText(
                         text = if (selectMode) "[全选]" else "[选择]",
                         style = MplayerType.sectionTab,
@@ -136,8 +159,8 @@ fun PlaylistDetailScreen(
                         },
                     )
                 }
+                HorizontalRule()
             }
-            HorizontalRule()
 
             if (rows.isEmpty()) {
                 Row(
