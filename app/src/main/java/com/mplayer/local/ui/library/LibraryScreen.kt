@@ -410,9 +410,45 @@ fun LibraryScreen(
                                         filterId == null || filterIdsState == null -> tracks
                                         else -> tracks.filter { it.id in filterIdsState }
                                     }
+                                    // 头行内容提具名局部值:空态/非空态共用(修 bug 2026-12-08:筛选头曾被
+                                    // 绑架在列表非空分支,0 首歌单筛选时筛选头消失→页内无清除入口)
+                                    val filterHeaderRow: @Composable RowScope.() -> Unit = {
+                                        // R8:无歌单隐藏(R5);playlistsModel 未接线时不显示
+                                        if (playlists2.isNotEmpty() && pm != null) {
+                                            if (filterId == null) {
+                                                TapText(
+                                                    text = "[按歌单筛选]",
+                                                    style = MplayerType.sectionTab,
+                                                    color = c.ink,
+                                                    onClick = { showFilterSheet = true },
+                                                )
+                                            } else {
+                                                FilterActiveKey(
+                                                    filterId = filterId,
+                                                    playlists = playlists2,
+                                                    onOpenSheet = { showFilterSheet = true },
+                                                    onClear = { model.clearPlaylistFilter() },
+                                                )
+                                            }
+                                        }
+                                    }
                                     if (displayTracks.isEmpty()) {
-                                        // R6:空态按筛选态分流文案
-                                        PaneMessage(if (filterId != null) "歌单为空" else "暂无曲目")
+                                        // R6:空态按筛选态分流文案;筛选头是筛选态常驻 UI,空态照常渲染
+                                        // (视觉规格照 LibrarySongList 头行:horizontal 16dp/vertical 4dp)
+                                        Column(Modifier.fillMaxSize()) {
+                                            Row(
+                                                Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                            ) {
+                                                // 扩展函数类型 invoke 须显式传 RowScope receiver(头行先例同款)
+                                                filterHeaderRow.invoke(this)
+                                            }
+                                            Box(Modifier.weight(1f)) {
+                                                PaneMessage(if (filterId != null) "歌单为空" else "暂无曲目")
+                                            }
+                                        }
                                     } else {
                                         // 底部留白:迷你播放条悬浮时不遮挡最后曲目(I8),移入 LibrarySongList
                                         LibrarySongList(
@@ -427,26 +463,7 @@ fun LibraryScreen(
                                             onBatchAddToPlaylist = onBatchAddToPlaylist,
                                             // R9:筛选变更(清除/换歌单)连带退选区(Step 3 resetKey 语义)
                                             resetKey = filterId,
-                                            headerLeft = {
-                                                // R8:无歌单隐藏(R5);playlistsModel 未接线时不显示
-                                                if (playlists2.isNotEmpty() && pm != null) {
-                                                    if (filterId == null) {
-                                                        TapText(
-                                                            text = "[按歌单筛选]",
-                                                            style = MplayerType.sectionTab,
-                                                            color = c.ink,
-                                                            onClick = { showFilterSheet = true },
-                                                        )
-                                                    } else {
-                                                        FilterActiveKey(
-                                                            filterId = filterId,
-                                                            playlists = playlists2,
-                                                            onOpenSheet = { showFilterSheet = true },
-                                                            onClear = { model.clearPlaylistFilter() },
-                                                        )
-                                                    }
-                                                }
-                                            },
+                                            headerLeft = filterHeaderRow,
                                         )
                                     }
                                 }
@@ -850,7 +867,21 @@ private fun SearchPane(
         // R2/D3:筛选挂时搜索结果取交集(∩ 歌单曲目集);空结果仍走「无匹配结果」(搜索词或筛选所致,语义不变)
         val tracks = filterTrackIds?.let { ids -> all.filter { it.id in ids } } ?: all
         if (tracks.isEmpty()) {
-            PaneMessage("无匹配结果")
+            // 空态照常渲染筛选头(修 bug 2026-12-08 同根因:搜索 ∩ 筛选无匹配时头消失→无法清除)
+            Column(Modifier.fillMaxSize()) {
+                if (filterHeader != null) {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        // 扩展函数类型 invoke 须显式传 RowScope receiver(头行先例同款)
+                        filterHeader.invoke(this)
+                    }
+                }
+                Box(Modifier.weight(1f)) { PaneMessage("无匹配结果") }
+            }
         } else {
             LibrarySongList(tracks, onPlayTrack, onSongFileDeleted, playback, onAddToPlaylist = onAddToPlaylist, miniBarVisible = miniBarVisible, batchWriting = batchWriting, resetKey = query, onBatchAddToPlaylist = onBatchAddToPlaylist, headerLeft = filterHeader)
         }
