@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -30,6 +31,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mplayer.local.data.db.TrackEntity
 import com.mplayer.local.playback.PlaybackUiState
+import com.mplayer.local.playback.currentTrackIndexIn
 import com.mplayer.local.playback.isCurrentTrack
 import com.mplayer.local.ui.components.BottomListPadding
 import com.mplayer.local.ui.components.SelectionBar
@@ -43,7 +45,8 @@ import com.mplayer.local.ui.theme.MplayerType
 /**
  * 歌单详情(设计 §6「列表」二级页):
  * 播放全部(R1:替换队列从第一首播,跟随当前播放模式)、逐条试播、移出条目(position 保留空洞);
- * 批量选区(歌单批量 2026-12-07):[选择] 进选区 → 批量移出 / 加入其他歌单(范围 B)。
+ * 批量选区(歌单批量 2026-12-07):[选择] 进选区 → 批量移出 / 加入其他歌单(范围 B);
+ * 返回定位(R6/R7):进组合首次定位到正播的歌,切歌不跟随。
  */
 @Composable
 fun PlaylistDetailScreen(
@@ -64,6 +67,20 @@ fun PlaylistDetailScreen(
     // track 与其 entry 配对后按下标遍历,点播索引与列表严格对齐(终审 M3)
     val rows = entries.mapNotNull { e -> e.track?.let { t -> e to t } }
     val tracks = rows.map { it.second }
+
+    // 返回定位(R6/R7):进组合首次定位到正在播放的歌,之后切歌不跟随;
+    // key 必含 tracks——从播放页返回时 currentUri 早已就绪而 entries Flow 首发稍晚,
+    // 仅 key currentUri 会在空列表首跑(索引 -1 不定位)且不再重触发 → 定位静默失效(复审 P0)
+    val listState = rememberLazyListState()
+    var located by remember { mutableStateOf(false) }
+    LaunchedEffect(playback.currentUri, tracks) {
+        if (located) return@LaunchedEffect
+        val i = currentTrackIndexIn(tracks, playback)
+        if (i >= 0) {
+            listState.scrollToItem(i)
+            located = true
+        }
+    }
 
     // 选区状态(remember 非 saveable:离页组合销毁归零;旋转丢选区与乐库同款取舍 M5)
     var selectMode by remember { mutableStateOf(false) }
@@ -173,6 +190,7 @@ fun PlaylistDetailScreen(
             } else {
                 LazyColumn(
                     Modifier.weight(1f),
+                    state = listState, // R6:返回定位滚动目标(头行在 LazyColumn 外,I4:索引=行索引无偏移)
                     // 详情页有迷你条悬浮:底部留白统一引用共享常量;选区态增高防末行被操作栏遮挡(I2)
                     contentPadding = PaddingValues(
                         bottom = if (selectMode) BottomListPadding + SelectionBarHeight + 16.dp else BottomListPadding,
