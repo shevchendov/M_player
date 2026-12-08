@@ -4,6 +4,7 @@ import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -47,7 +48,8 @@ import com.mplayer.local.ui.theme.MplayerType
  * 歌单详情(设计 §6「列表」二级页):
  * 播放全部(R1:替换队列从第一首播,跟随当前播放模式)、逐条试播、移出条目(position 保留空洞);
  * 批量选区(歌单批量 2026-12-07):[选择] 进选区 → 批量移出 / 加入其他歌单(范围 B);
- * 返回定位(R6/R7):进组合首次定位到正播的歌,切歌不跟随。
+ * 返回定位(R6/R7):进组合首次定位到正播的歌,切歌不跟随;
+ * 加歌入口(加歌 2026-12-08):列表尾行弹选歌器(spec R1-R8,空歌单同样显示)。
  */
 @Composable
 fun PlaylistDetailScreen(
@@ -104,6 +106,16 @@ fun PlaylistDetailScreen(
     // D5 幽灵修剪:条目被移出/曲目被删后选区自动收缩,n/m 恒真实(技术评审 I3)
     LaunchedEffect(rows) {
         if (selectMode) selectedIds = selectedIds intersect rows.map { it.second.id }.toSet()
+    }
+
+    // 加歌弹层(R7 本地托管,A2 豁免理由见 spec §4):pickerTracks=null 不渲染弹层;
+    // 每次点入口重拉全库(会话内曲库变动自愈);关闭后 pickerOpen=false,勾选随弹层组合销毁清零(R3)
+    var pickerOpen by remember { mutableStateOf(false) }
+    var pickerTracks by remember { mutableStateOf<List<TrackEntity>?>(null) }
+    val existingIdSet = remember(tracks) { tracks.map { it.id }.toSet() } // R4:已在集合,entries 现成派生零查询
+    val openPicker: () -> Unit = {
+        pickerOpen = true
+        model.libraryTracksAsync { pickerTracks = it }
     }
 
     Box(Modifier.fillMaxSize()) {
@@ -187,12 +199,14 @@ fun PlaylistDetailScreen(
             }
 
             if (rows.isEmpty()) {
-                Row(
+                // 空歌单(R1):文案 + 加歌入口(空态唯一动作);无选区态,无需 if
+                Column(
                     Modifier.fillMaxSize(),
-                    horizontalArrangement = androidx.compose.foundation.layout.Arrangement.Center,
-                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
                 ) {
                     Text(text = "歌单为空", style = MplayerType.sectionTab, color = c.inkDim)
+                    AddSongsEntry(onClick = openPicker)
                 }
             } else {
                 LazyColumn(
@@ -229,6 +243,10 @@ fun PlaylistDetailScreen(
                             },
                         )
                         HorizontalRule()
+                    }
+                    // R1:加歌入口尾行(选区态隐藏);置于 itemsIndexed 之后,行索引零偏移(I4/验收9)
+                    if (!selectMode) {
+                        item { AddSongsEntry(onClick = openPicker) }
                     }
                 }
             }
@@ -270,5 +288,48 @@ fun PlaylistDetailScreen(
                 )
             }
         }
+
+        // 加歌弹层(R5 关层即写):pickerTracks 未就绪不渲染(R7);提具名局部值规避智能转换限制
+        if (pickerOpen) {
+            val pt = pickerTracks
+            if (pt != null) {
+                TrackPickerSheet(
+                    tracks = pt,
+                    existingIds = existingIdSet,
+                    onConfirm = { ids ->
+                        pickerOpen = false
+                        model.addTracksAsync(playlistId, ids) { added, existed ->
+                            val msg = if (existed > 0) "已加 $added 首，$existed 首已在歌单" else "已加 $added 首"
+                            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    onDismiss = { pickerOpen = false },
+                )
+            }
+        }
+    }
+}
+
+/**
+ * 加歌入口行(R1):列表尾行与空歌单空态两处复用;直角文本键,黑白灰铁律;
+ * indication=null 对齐全页静默风格,整行热区。
+ */
+@Composable
+private fun AddSongsEntry(onClick: () -> Unit) {
+    val c = MplayerTheme.colors
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+            ) { onClick() }
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+    ) {
+        Text(
+            text = "[+ 添加歌曲]",
+            style = MplayerType.sectionTab,
+            color = c.ink,
+        )
     }
 }
