@@ -46,7 +46,7 @@ import com.mplayer.local.ui.theme.MplayerType
 
 /**
  * 歌单详情(设计 §6「列表」二级页):
- * 播放全部(R1:替换队列从第一首播,跟随当前播放模式)、逐条试播、移出条目(position 保留空洞);
+ * 播放全部(R1:替换队列从第一首播,跟随当前播放模式)、逐条试播、长按滑出 [移出](长按统一 2026-12-08,position 保留空洞);
  * 批量选区(歌单批量 2026-12-07):[选择] 进选区 → 批量移出 / 加入其他歌单(范围 B);
  * 返回定位(R6/R7):进组合首次定位到正播的歌,切歌不跟随;
  * 加歌入口(加歌 2026-12-08):播放全部行右置 [加歌] 弹选歌器(spec R1-R8 修订,空歌单走空态入口)。
@@ -100,8 +100,17 @@ fun PlaylistDetailScreen(
         selectedIds = if (id in selectedIds) selectedIds - id else selectedIds + id
     }
 
+    // 长按滑出(长按统一 2026-12-08,R2/R4):pane 级单行展开,键 = 条目 trackId;
+    // 收起契约对齐乐库:点展开行收起 / 滚动收起 / 背景点按收起 / 进选区收起
+    var revealedKey by remember { mutableStateOf<Long?>(null) }
+
     // D4:返回键=退选区(详情页无既有 BackHandler,本处晚于 MainActivity:74 注册 → 选区优先,退完才弹路由栈)
     BackHandler(enabled = selectMode) { exitSelection() }
+
+    // 滚动收起:进入滚动状态即收起展开行(状态在 pane 级,滚动不丢、只收;乐库同款)
+    LaunchedEffect(listState.isScrollInProgress) {
+        if (listState.isScrollInProgress) revealedKey = null
+    }
 
     // D5 幽灵修剪:条目被移出/曲目被删后选区自动收缩,n/m 恒真实(技术评审 I3)
     LaunchedEffect(rows) {
@@ -118,7 +127,15 @@ fun PlaylistDetailScreen(
         model.libraryTracksAsync { pickerTracks = it }
     }
 
-    Box(Modifier.fillMaxSize()) {
+    Box(
+        Modifier
+            .fillMaxSize()
+            // 背景点按收起(R4④):行内点按被子行先行消费,只有空白点按落到这里(乐库同款)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+            ) { revealedKey = null },
+    ) {
         Column(Modifier.fillMaxSize()) {
             Row(
                 Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
@@ -198,6 +215,7 @@ fun PlaylistDetailScreen(
                         onClick = {
                             if (!selectMode) {
                                 selectMode = true
+                                revealedKey = null // R4⑤:进选区收起展开行(乐库 enterSelection 同款)
                             } else if (selectedIds.size == tracks.size) {
                                 selectedIds = emptySet() // D6:全选再点=清空
                             } else {
@@ -229,29 +247,29 @@ fun PlaylistDetailScreen(
                     ),
                 ) {
                     itemsIndexed(rows) { i, (entry, track) ->
-                        // trailing 显式命名:TrackRow 末参现是 onDelete(长按删除),尾随 lambda 会被误绑
+                        // 长按滑出(长按统一 2026-12-08,R2/R6):滑出 [移出] 替代原行尾常驻按钮;
+                        // 展开态点行仅收起不试播(R4②);选区态长按由 TrackRow 内置禁用(D2)
+                        val revealRow: () -> Unit = { revealedKey = entry.entry.trackId }
                         TrackRow(
                             i,
                             track,
-                            onClick = { onPlayTrack(tracks, i) },
+                            onClick = {
+                                if (revealedKey == entry.entry.trackId) revealedKey = null else onPlayTrack(tracks, i)
+                            },
+                            onLongClick = revealRow,
+                            revealed = revealedKey == entry.entry.trackId,
+                            onDelete = {
+                                revealedKey = null
+                                model.removeEntryAsync(playlistId, entry.entry.trackId) {
+                                    Toast.makeText(context, "已移出", Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                            deleteLabel = "移出",
                             isCurrent = playback.isCurrentTrack(track.sourceUri),
                             currentPaused = !playback.isPlaying,
                             selectMode = selectMode,
                             selected = track.id in selectedIds,
                             onToggleSelect = { toggleSelect(track.id) },
-                            // C1:选区模式行尾 [移出] 隐藏(与底栏双删除入口并存会打架,移出仅走底栏);
-                            // 以条件空渲染实现,规避 if-null-else 的 Composable lambda 推断缺陷(Task 4 Ruling 同款)
-                            trailing = {
-                                if (!selectMode) {
-                                    TapText(
-                                        text = "[移出]",
-                                        style = MplayerType.sectionTab,
-                                        color = c.inkDim,
-                                        onClick = { model.removeEntry(playlistId, entry.entry.trackId) },
-                                        modifier = Modifier.padding(start = 12.dp),
-                                    )
-                                }
-                            },
                         )
                         HorizontalRule()
                     }

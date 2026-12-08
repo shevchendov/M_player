@@ -101,6 +101,14 @@ class PlaylistsViewModel(
         viewModelScope.launch { entryDao.delete(playlistId, trackId) } // 剩余 position 保留空洞
     }
 
+    /** UI 用异步包装:移出单条(长按滑出 2026-12-08),完成后回调(移出 toast 时序)。 */
+    fun removeEntryAsync(playlistId: Long, trackId: Long, onDone: () -> Unit = {}) {
+        viewModelScope.launch {
+            entryDao.delete(playlistId, trackId)
+            onDone()
+        }
+    }
+
     /**
      * 批量追加:单遍查重+连续追加,返回 (新增数, 已存在数)——批量 toast 三分支的数据来源。
      * 口径(评审 D3/技术评审点9):added = trackIds 中不在现有条目的数量,existed = size - added;
