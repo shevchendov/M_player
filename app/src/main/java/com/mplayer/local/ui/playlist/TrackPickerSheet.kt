@@ -46,7 +46,8 @@ import com.mplayer.local.ui.theme.MplayerType
  * 关键行为(spec R3/R4,与乐库选区的关键差异):
  * - 勾选**跨搜索累计**:selectedIds 独立于 query 存活,搜 A 勾 1 再搜 B 勾 2 确认 3 首
  *   (乐库 D5「词变清空选区」在此是反模式——选歌器的心智是"攒一批",不随搜索清空);
- * - 已在歌单的行置灰 + 「已在」标签,禁勾选(事前防重 R4),仍参与搜索过滤;
+ * - 已在本歌单的曲目**直接不展示**(R4 2026-12-08 验收修订:自动过滤,废止置灰+「已在」标签;
+ *   全部已加入时列表区留白,用户裁定不放提示文案);
  * - 确认键 N=0 禁用(R2,对齐 [加入其他歌单] enabled 语义)。
  */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -65,8 +66,10 @@ fun TrackPickerSheet(
     // 确认防抖(对齐 AddToPlaylistSheet 终审 Minor 1):同帧双击一票否决
     var confirming by remember { mutableStateOf(false) }
 
-    // R6:title/artist contains 忽略大小写,artist null 安全;已在歌单的行仍参与过滤(R4)
-    val visible = tracks.filter { t ->
+    // R4(2026-12-08 修订):先滤掉已在本歌单的曲目(直接不展示);R6:再按 query 过滤,
+    // title/artist contains 忽略大小写,artist null 安全
+    val pool = tracks.filter { it.id !in existingIds }
+    val visible = pool.filter { t ->
         query.isBlank() ||
             t.title.contains(query, ignoreCase = true) ||
             (t.artist?.contains(query, ignoreCase = true) ?: false)
@@ -103,12 +106,14 @@ fun TrackPickerSheet(
             )
             when {
                 tracks.isEmpty() -> PickerEmptyText("曲库为空", Modifier.weight(1f)) // R6
+                // R4 修订:全部已加入 → 留白(用户裁定 2026-12-08,不放提示);置于 visible 判定前,
+                // 此时即便有 query 也留白而非「无匹配」
+                pool.isEmpty() -> Spacer(Modifier.weight(1f))
                 visible.isEmpty() -> PickerEmptyText("无匹配", Modifier.weight(1f)) // R6
                 else -> LazyColumn(Modifier.weight(1f)) {
                     items(visible, key = { it.id }) { track ->
                         PickerRow(
                             track = track,
-                            pickable = track.id !in existingIds,
                             selected = track.id in selectedIds,
                             onToggle = {
                                 selectedIds = if (track.id in selectedIds) {
@@ -162,12 +167,11 @@ private fun PickerEmptyText(text: String, modifier: Modifier) {
 /**
  * 选歌行(A3:不复用 TrackRow——其条件维度已多,轻量自建;勾选框为 SelectBox 第二份实现,
  * 视觉规格对齐:20dp 直角、选中 ink 实心、未选 paper 底 + ink 边框,禁 Material Checkbox)。
- * 已在歌单的行:置灰(inkDim) + 「已在」标签 + clickable(enabled=false) 禁勾(R4)。
+ * R4 修订:已在本歌单的曲目在进入本组件前已被滤掉,行只余勾选一种形态。
  */
 @Composable
 private fun PickerRow(
     track: TrackEntity,
-    pickable: Boolean,
     selected: Boolean,
     onToggle: () -> Unit,
 ) {
@@ -175,7 +179,7 @@ private fun PickerRow(
     Row(
         Modifier
             .fillMaxWidth()
-            .clickable(enabled = pickable) { onToggle() }
+            .clickable { onToggle() }
             .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -190,7 +194,7 @@ private fun PickerRow(
             Text(
                 text = track.title,
                 style = MplayerType.trackTitle,
-                color = if (pickable) c.ink else c.inkDim,
+                color = c.ink,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -200,14 +204,6 @@ private fun PickerRow(
                 color = c.inkDim,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-            )
-        }
-        if (!pickable) {
-            Text(
-                text = "已在",
-                style = MplayerType.sectionTab,
-                color = c.inkDim,
-                modifier = Modifier.padding(start = 12.dp),
             )
         }
     }
