@@ -131,6 +131,11 @@ class PlaylistsViewModel(
         }
     }
 
+    /** UI 用异步包装:拉全库曲目(选歌器数据源,加歌 2026-12-08);C1 裁决:suspend 不得 UI 直调。 */
+    fun libraryTracksAsync(onLoaded: (List<TrackEntity>) -> Unit = {}) {
+        viewModelScope.launch { onLoaded(tracksProvider()) }
+    }
+
     /** UI 用异步包装:批量移出,完成后回调。 */
     fun removeTracksAsync(playlistId: Long, trackIds: List<Long>, onDone: () -> Unit = {}) {
         viewModelScope.launch { removeTracks(playlistId, trackIds); onDone() }
