@@ -21,6 +21,7 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlin.coroutines.resume
+import kotlin.random.Random
 
 /** 播放状态(UI 只读)。 */
 data class PlaybackUiState(
@@ -310,7 +311,29 @@ class PlaybackController(
         if (c.isPlaying) c.pause() else c.play()
     }
 
-    fun next() { controller?.seekToNext() }
+    /** 下一首:有下一首照跳;**队尾环回**(修 bug 2026-12-29:Media3 REPEAT_MODE_OFF 下
+     *  seekToNext 在队尾 no-op,全入口共用本方法)。按播放模式:顺序/单曲循环回首曲
+     *  (手动环回,顺序模式播完自动停的语义不变);随机档随机跳排除当前;单曲队列重播自己。 */
+    fun next() {
+        val c = controller ?: return
+        if (c.hasNextMediaItem()) {
+            c.seekToNext()
+            return
+        }
+        val count = c.mediaItemCount
+        if (count <= 0) return
+        if (count == 1) {
+            c.seekTo(0, 0)
+            return
+        }
+        if (_state.value.playMode == PlayMode.SHUFFLE) {
+            var target = Random.nextInt(count)
+            if (target == c.currentMediaItemIndex) target = (target + 1) % count
+            c.seekTo(target, 0)
+        } else {
+            c.seekTo(0, 0)
+        }
+    }
     fun previous() { controller?.seekToPrevious() }
     fun seekTo(positionMs: Long) { controller?.seekTo(positionMs) }
 
