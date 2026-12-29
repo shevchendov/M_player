@@ -3,6 +3,7 @@ package com.mplayer.local.playback
 import android.content.Intent
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
@@ -23,6 +24,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.random.Random
 
 /**
  * 播放前台服务(设计 F2):媒体通知、蓝牙 AVRCP、音频焦点、
@@ -71,7 +73,10 @@ class PlaybackService : MediaSessionService() {
                 ),
             )
             .build()
-        mediaSession = MediaSession.Builder(this, player)
+        // Session 侧 player 用队尾环回包装(2026-12-29 修复后半):通知栏/锁屏/蓝牙 AVRCP
+        // 的「下一首」由 MediaSession 直达此 player,不经 app 侧 PlaybackController.next()
+        val sessionPlayer = QueueEndLoopPlayer(player)
+        mediaSession = MediaSession.Builder(this, sessionPlayer)
             // 评审修复(建议 10):通知/锁屏卡片点回 App 的目标 Activity;缺省时部分设备
             // 点媒体通知无反应(setSessionActivity 官方必配项)
             .setSessionActivity(
@@ -185,4 +190,45 @@ class PlaybackService : MediaSessionService() {
         serviceScope.cancel()
         super.onDestroy()
     }
+}
+
+/**
+ * Session 侧队尾环回包装(2026-12-29 修复后半,终审 🟡1):通知栏/锁屏/蓝牙 AVRCP 的
+ * 「下一首」由 MediaSession 直达本包装 player,不经 app 侧 [PlaybackController.next]。
+ * 逻辑与 PlaybackController.next() 镜像:有下一首照跳;队尾按播放模式环回——
+ * 顺序/单曲循环回首曲(随机档随机跳排除当前);单曲队列重播自己。
+ * 另将 COMMAND_SEEK_TO_NEXT 恒置可用([isCommandAvailable]/[getAvailableCommands] 双覆写):
+ * 否则 REPEAT_MODE_OFF 队尾时命令不可用,通知的下一首键被置灰,环回无从触发。
+ * 播放模式直接读 player 实际值(repeatMode/shuffleModeEnabled),比镜像状态更权威。
+ */
+@androidx.annotation.OptIn(UnstableApi::class)
+private class QueueEndLoopPlayer(wrapped: Player) : ForwardingPlayer(wrapped) {
+
+    override fun seekToNext() {
+        if (hasNextMediaItem()) {
+            super.seekToNext()
+            return
+        }
+        val count = mediaItemCount
+        if (count <= 0) return
+        if (count == 1) {
+            seekTo(0, 0)
+            return
+        }
+        if (shuffleModeEnabled) {
+            var target = Random.nextInt(count)
+            if (target == currentMediaItemIndex) target = (target + 1) % count
+            seekTo(target, 0)
+        } else {
+            seekTo(0, 0)
+        }
+    }
+
+    override fun isCommandAvailable(command: Int): Boolean =
+        command == Player.COMMAND_SEEK_TO_NEXT || super.isCommandAvailable(command)
+
+    override fun getAvailableCommands(): Player.Commands =
+        super.getAvailableCommands().buildUpon()
+            .add(Player.COMMAND_SEEK_TO_NEXT)
+            .build()
 }

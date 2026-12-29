@@ -312,8 +312,10 @@ class PlaybackController(
     }
 
     /** 下一首:有下一首照跳;**队尾环回**(修 bug 2026-12-29:Media3 REPEAT_MODE_OFF 下
-     *  seekToNext 在队尾 no-op,全入口共用本方法)。按播放模式:顺序/单曲循环回首曲
-     *  (手动环回,顺序模式播完自动停的语义不变);随机档随机跳排除当前;单曲队列重播自己。 */
+     *  seekToNext 在队尾 no-op,app 内入口共用本方法)。按播放模式:顺序/单曲循环回首曲
+     *  (手动环回,顺序模式播完自动停的语义不变);随机档随机跳排除当前;单曲队列重播自己。
+     *  通知栏/锁屏/蓝牙的 next 不经此处,走 service 侧 QueueEndLoopPlayer 同逻辑镜像
+     *  (PlaybackService.kt,终审 🟡1)。 */
     fun next() {
         val c = controller ?: return
         if (c.hasNextMediaItem()) {
