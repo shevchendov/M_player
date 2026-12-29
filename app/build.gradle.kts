@@ -7,6 +7,22 @@ plugins {
     alias(libs.plugins.ksp)
 }
 
+// —— 发版流水线配套(2026-12-29, feat/auto-release-workflow):版本号动态推导 ——
+// versionName 跟 tag 走:CI 从 push 的 v* tag 注入 RELEASE_TAG;本地回退最近 tag;无 tag 回退 0.1.0。
+// versionCode = git 提交总数(单调递增,本地/CI 同 HEAD 同值,不再手工维护)。
+private fun git(vararg args: String): String = runCatching {
+    ProcessBuilder("git", *args)
+        .redirectErrorStream(true)
+        .start()
+        .inputStream.bufferedReader().readText().trim()
+}.getOrDefault("")
+
+val gitCommitCount: Int = git("rev-list", "--count", "HEAD").toIntOrNull() ?: 1
+val releaseVersionName: String =
+    System.getenv("RELEASE_TAG")?.removePrefix("v")?.ifEmpty { null }
+        ?: git("describe", "--tags", "--abbrev=0").removePrefix("v").ifEmpty { null }
+        ?: "0.1.0"
+
 android {
     namespace = "com.mplayer.local"
     compileSdk = 36
@@ -15,8 +31,9 @@ android {
         applicationId = "com.mplayer.local"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0"
+        // 版本号动态推导,规则见文件顶部注释(2026-12-29 发版流水线)
+        versionCode = gitCommitCount
+        versionName = releaseVersionName
     }
 
     buildTypes {
