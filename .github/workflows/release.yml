@@ -42,7 +42,8 @@ jobs:
       - name: Build debug APK
         env:
           RELEASE_TAG: ${{ github.ref_name }}
-        run: ./gradlew --no-daemon :app:assembleDebug
+        # chmod 防御:Windows 上 wrapper 重新生成会丢执行位(index 已 chmod=+x,此为双保险)
+        run: chmod +x gradlew && ./gradlew --no-daemon :app:assembleDebug
 
       - name: Rename APK
         run: cp app/build/outputs/apk/debug/app-debug.apk "M_player-${{ github.ref_name }}-debug.apk"
