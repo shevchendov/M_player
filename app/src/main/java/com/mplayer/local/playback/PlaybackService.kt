@@ -224,6 +224,13 @@ private class QueueEndLoopPlayer(wrapped: Player) : ForwardingPlayer(wrapped) {
         }
     }
 
+    /** 命令 8 防御(终审 🟡1):当前无路径直达(字节码核实通知/蓝牙均归到命令 9),但
+     *  seekToNextMediaItem 是公开 API——未来新 controller 直接发命令 8 时,未覆写会
+     *  委托裸 player 在队尾 no-op,豁口重开。统一归到 seekToNext() 同逻辑。 */
+    override fun seekToNextMediaItem() {
+        seekToNext()
+    }
+
     override fun isCommandAvailable(command: Int): Boolean =
         command == Player.COMMAND_SEEK_TO_NEXT || super.isCommandAvailable(command)
 
