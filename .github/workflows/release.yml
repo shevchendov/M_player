@@ -1,5 +1,6 @@
 # 自动发版流水线(2026-12-29, feat/auto-release-workflow):
 #   push v* tag → 云端构建 debug APK → 自动创建 Release 并上传安装包。
+#   **发版全流程 SOP(含 Release 说明 PATCH/装机验证)见 docs/RELEASE.md,发版缺步不可。**
 #   版本号:versionName=tag(v0.1.0→"0.1.0",经 RELEASE_TAG 注入),versionCode=git 提交总数,
 #   推导逻辑见 app/build.gradle.kts defaultConfig 注释。
 #   签名:还原仓库内 debug.keystore(.github/keystore/debug.keystore.b64)——与 adb 装机包
