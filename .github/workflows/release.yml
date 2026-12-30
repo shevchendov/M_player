@@ -43,6 +43,10 @@ jobs:
       - name: Build debug APK
         env:
           RELEASE_TAG: ${{ github.ref_name }}
+          # Subsonic 配置注入(2026-12-30):GitHub Secrets 加密存储,build.gradle.kts 环境变量优先读取
+          SUBSONIC_URL: ${{ secrets.SUBSONIC_URL }}
+          SUBSONIC_USER: ${{ secrets.SUBSONIC_USER }}
+          SUBSONIC_PASSWORD: ${{ secrets.SUBSONIC_PASSWORD }}
         # chmod 防御:Windows 上 wrapper 重新生成会丢执行位(index 已 chmod=+x,此为双保险)
         run: chmod +x gradlew && ./gradlew --no-daemon :app:assembleDebug
 

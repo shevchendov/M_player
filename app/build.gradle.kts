@@ -31,9 +31,10 @@ val localProps = Properties().apply {
     val f = rootProject.file("local.properties")
     if (f.exists()) f.inputStream().use { load(it) }
 }
-val subsonicUrlProp = localProps.getProperty("SUBSONIC_URL") ?: ""
-val subsonicUserProp = localProps.getProperty("SUBSONIC_USER") ?: ""
-val subsonicPasswordProp = localProps.getProperty("SUBSONIC_PASSWORD") ?: ""
+// 配置来源优先级:环境变量(CI GitHub Secrets 注入,2026-12-30 接通) > local.properties(本机开发) > 空占位(fail-fast)
+val subsonicUrlProp = System.getenv("SUBSONIC_URL")?.takeIf { it.isNotBlank() } ?: localProps.getProperty("SUBSONIC_URL") ?: ""
+val subsonicUserProp = System.getenv("SUBSONIC_USER")?.takeIf { it.isNotBlank() } ?: localProps.getProperty("SUBSONIC_USER") ?: ""
+val subsonicPasswordProp = System.getenv("SUBSONIC_PASSWORD")?.takeIf { it.isNotBlank() } ?: localProps.getProperty("SUBSONIC_PASSWORD") ?: ""
 
 /** 生成 SubsonicDefaults.kt(AGP 9 Variant API 范式:DirectoryProperty 输出 + addGeneratedSourceDirectory 接线)。 */
 abstract class GenerateSubsonicDefaultsTask : DefaultTask() {
