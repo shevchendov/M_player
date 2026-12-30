@@ -3,6 +3,8 @@ package com.mplayer.local.data.db
 import android.content.Context
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
+import com.mplayer.local.playback.PlayEntry
+import com.mplayer.local.data.source.SourceTrack
 import com.mplayer.local.ui.playlist.PlaylistsViewModel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
@@ -134,12 +136,37 @@ class PlaylistDaoTest {
 
     private suspend fun vm(
         tracks: List<TrackEntity> = emptyList(),
-        captured: MutableList<List<TrackEntity>> = mutableListOf(),
+        captured: MutableList<List<PlayEntry>> = mutableListOf(),
     ): PlaylistsViewModel = PlaylistsViewModel(
         tracksProvider = { tracks },
         dao = db.playlistDao(),
         entryDao = db.playlistEntryDao(),
+        onlineEntryDao = db.playlistOnlineEntryDao(),
         enqueueAll = { captured += it },
+    )
+
+    private fun entryTitle(e: PlayEntry): String = when (e) {
+        is PlayEntry.Local -> e.track.title
+        is PlayEntry.Online -> e.track.title
+    }
+
+    /** 直插一条在线条目(绕过 VM,构造混排场景)。 */
+    private suspend fun insertOnlineEntry(
+        playlistId: Long,
+        songId: String,
+        position: Int,
+        title: String = songId,
+    ) = db.playlistOnlineEntryDao().insertAll(
+        listOf(
+            PlaylistOnlineEntryEntity(
+                playlistId = playlistId,
+                songId = songId,
+                position = position,
+                title = title,
+                artist = "oa",
+                durationMs = 180_000L,
+            ),
+        ),
     )
 
     @Test
@@ -168,15 +195,15 @@ class PlaylistDaoTest {
     fun enqueue_passes_tracks_in_playlist_order() = runTest {
         val tracks = insertTracks(3)
         val pid = playlistWithEntries(tracks.map { it.id }, positions = listOf(2, 0, 1))
-        val captured = mutableListOf<List<TrackEntity>>()
+        val captured = mutableListOf<List<PlayEntry>>()
         val model = vm(captured = captured)
         model.enqueue(pid)
-        assertEquals(listOf("t2", "t3", "t1"), captured.single().map { it.title })
+        assertEquals(listOf("t2", "t3", "t1"), captured.single().map { entryTitle(it) })
     }
 
     @Test
     fun enqueue_empty_playlist_is_noop() = runTest {
-        val captured = mutableListOf<List<TrackEntity>>()
+        val captured = mutableListOf<List<PlayEntry>>()
         val model = vm(captured = captured)
         val pid = db.playlistDao().insert(PlaylistEntity(name = "empty", createdAt = 1L))
         model.enqueue(pid)
@@ -201,5 +228,102 @@ class PlaylistDaoTest {
         val pid = playlistWithEntries(tracks.map { it.id })
         vm().removeTracks(pid, listOf(tracks[0].id, tracks[2].id))
         assertEquals(listOf(tracks[1].id), db.playlistEntryDao().entriesFor(pid).map { it.trackId })
+    }
+
+    // ---- 在线混排(v0.5.0 修订 3/5) ----
+
+    @Test
+    fun add_online_track_appends_at_global_max_and_dedupes() = runTest {
+        val tracks = insertTracks(2)
+        val pid = playlistWithEntries(tracks.map { it.id }, positions = listOf(0, 1))
+        val model = vm()
+        val online = SourceTrack("subsonic", "42", "在线曲", artist = "oa", durationMs = 180_000L)
+
+        model.addOnlineTrack(pid, online)
+        var rows = db.playlistOnlineEntryDao().entriesFor(pid)
+        assertEquals(1, rows.size)
+        // 全局序空间:追加位 = 本地 max+1 = 2;快照元数据落库
+        assertEquals(2, rows.single().position)
+        assertEquals("42", rows.single().songId)
+        assertEquals("在线曲", rows.single().title)
+
+        // 同 songId 再加 → no-op(不移动位置、不重复)
+        model.addOnlineTrack(pid, online.copy(title = "改名了"))
+        rows = db.playlistOnlineEntryDao().entriesFor(pid)
+        assertEquals(1, rows.size)
+        assertEquals("在线曲", rows.single().title)
+    }
+
+    @Test
+    fun local_add_entries_start_after_online_entries_in_global_order() = runTest {
+        // 终审 P1-1 回归:本地加歌入口(addTrack/addTracks)的 position 起点必须取两表全局 max+1;
+        // 旧实现只看本地表 max,本地 [pos0] + 在线 [pos1] 时新本地条目会撞位 pos1
+        // (归并平局本地在前 → 后加的本地曲排到先加的在线曲之前,「顺序=加歌顺序」失效)
+        val tracks = insertTracks(2)
+        val pid = playlistWithEntries(listOf(tracks[0].id), positions = listOf(0)) // 本地仅 t0
+        val model = vm()
+        model.addOnlineTrack(pid, SourceTrack("subsonic", "42", "在1")) // 在线 pos 1
+
+        // 单曲入口:新本地条目应在全局尾 pos 2(旧 bug = 本地 max+1 = 1,撞位)
+        model.addTrack(pid, tracks[1].id)
+        var locals = db.playlistEntryDao().entriesFor(pid)
+        assertEquals(2, locals.size)
+        assertEquals(2, locals.last().position)
+
+        // 批量入口:同款全局起点
+        db.playlistEntryDao().delete(pid, tracks[1].id) // 还原:本地 [t0],在线 [pos1]
+        model.addTracks(pid, listOf(tracks[1].id))
+        locals = db.playlistEntryDao().entriesFor(pid)
+        assertEquals(2, locals.size)
+        assertEquals(2, locals.last().position)
+    }
+
+    @Test
+    fun detail_rows_merge_local_and_online_by_position() = runTest {
+        val tracks = insertTracks(2)
+        val pid = playlistWithEntries(listOf(tracks[0].id), positions = listOf(0))
+        insertOnlineEntry(pid, "s1", position = 1, title = "在1")
+        db.playlistEntryDao().insertAll(
+            listOf(PlaylistEntryEntity(pid, tracks[1].id, position = 2)),
+        )
+
+        val rows = vm().detailRows(pid).first()
+        assertEquals(3, rows.size)
+        assertEquals(listOf(0, 1, 2), rows.map { it.position })
+        // 分型:local/online/local 恰一非空
+        assertEquals(tracks[0].title, rows[0].local?.track?.title)
+        assertEquals("在1", rows[1].online?.title)
+        assertEquals(tracks[1].title, rows[2].local?.track?.title)
+    }
+
+    @Test
+    fun enqueue_mixed_playlist_passes_both_kinds_in_order() = runTest {
+        val tracks = insertTracks(2)
+        val pid = playlistWithEntries(listOf(tracks[0].id), positions = listOf(0))
+        insertOnlineEntry(pid, "s1", position = 1, title = "在1")
+        db.playlistEntryDao().insertAll(
+            listOf(PlaylistEntryEntity(pid, tracks[1].id, position = 2)),
+        )
+        val captured = mutableListOf<List<PlayEntry>>()
+        vm(captured = captured).enqueue(pid)
+
+        val entries = captured.single()
+        assertEquals(3, entries.size)
+        assertEquals(listOf("t1", "在1", "t2"), entries.map { entryTitle(it) })
+        // 分型:本地曲 → Local(带 TrackEntity 全量),在线曲 → Online(songId 裸 id)
+        assertTrue(entries[0] is PlayEntry.Local)
+        val online = entries[1] as PlayEntry.Online
+        assertEquals("s1", online.track.trackId)
+        assertEquals(180_000L, online.track.durationMs)
+        assertTrue(entries[2] is PlayEntry.Local)
+    }
+
+    @Test
+    fun delete_playlist_cascades_online_entries() = runTest {
+        val tracks = insertTracks(1)
+        val pid = playlistWithEntries(tracks.map { it.id })
+        insertOnlineEntry(pid, "s1", position = 1)
+        db.playlistDao().delete(pid)
+        assertTrue(db.playlistOnlineEntryDao().entriesFor(pid).isEmpty())
     }
 }

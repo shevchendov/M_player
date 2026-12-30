@@ -104,7 +104,8 @@ interface PlaylistDao {
 
     /** 歌单行带条目数(乐库歌单筛选 2026-12-07,R7):LEFT JOIN 保无条目歌单 count=0。 */
     @Query(
-        "SELECT playlists.*, COUNT(playlist_entries.trackId) AS trackCount " +
+        "SELECT playlists.*, COUNT(playlist_entries.trackId) + " +
+            "(SELECT COUNT(*) FROM playlist_online_entries WHERE playlistId = playlists.id) AS trackCount " +
             "FROM playlists LEFT JOIN playlist_entries ON playlists.id = playlist_entries.playlistId " +
             "GROUP BY playlists.id ORDER BY playlists.createdAt",
     )
@@ -145,6 +146,23 @@ interface PlaylistEntryDao {
 
     @Query("DELETE FROM playlist_entries WHERE playlistId = :playlistId AND trackId = :trackId")
     suspend fun delete(playlistId: Long, trackId: Long)
+}
+
+/** 歌单在线条目 DAO(v0.5.0 修订 5):增删查 + 详情混排流。 */
+@Dao
+interface PlaylistOnlineEntryDao {
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertAll(entries: List<PlaylistOnlineEntryEntity>)
+
+    @Query("SELECT * FROM playlist_online_entries WHERE playlistId = :playlistId ORDER BY position")
+    suspend fun entriesFor(playlistId: Long): List<PlaylistOnlineEntryEntity>
+
+    /** 详情页混排行数据源(Room flow,条目增删自动重发射)。 */
+    @Query("SELECT * FROM playlist_online_entries WHERE playlistId = :playlistId ORDER BY position")
+    fun entriesForFlow(playlistId: Long): Flow<List<PlaylistOnlineEntryEntity>>
+
+    @Query("DELETE FROM playlist_online_entries WHERE playlistId = :playlistId AND songId = :songId")
+    suspend fun delete(playlistId: Long, songId: String)
 }
 
 @Dao

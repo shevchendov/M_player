@@ -26,8 +26,8 @@ import com.mplayer.local.lyrics.LyricsResolver
 import com.mplayer.local.lyrics.OnlineLyrics
 import com.mplayer.local.playback.PlaybackController
 import com.mplayer.local.data.db.TrackEntity
-import com.mplayer.local.data.source.HttpUrlTransport
-import com.mplayer.local.data.source.OnlineTrackId
+import com.mplayer.local.data.source.SourceTrack
+import com.mplayer.local.data.subsonic.SubsonicIds
 import com.mplayer.local.ui.components.MiniPlayerBar
 import com.mplayer.local.ui.library.LibraryScreen
 import com.mplayer.local.ui.nav.Navigator
@@ -38,7 +38,6 @@ import com.mplayer.local.ui.playlist.PlaylistDetailScreen
 import com.mplayer.local.ui.playlist.PlaylistsViewModel
 import com.mplayer.local.ui.queue.QueueScreen
 import com.mplayer.local.ui.settings.SettingsScreen
-import com.mplayer.local.ui.settings.SettingsViewModel
 import com.mplayer.local.ui.theme.MplayerTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -86,8 +85,9 @@ class MainActivity : ComponentActivity() {
                         tracksProvider = { ServiceLocator.database(appContext).trackDao().listAll() },
                         dao = ServiceLocator.database(appContext).playlistDao(),
                         entryDao = ServiceLocator.database(appContext).playlistEntryDao(),
-                        // 整表加入队列:追加到当前队列尾部,不打断播放
-                        enqueueAll = { tracks -> controller.enqueueAll(tracks) },
+                        onlineEntryDao = ServiceLocator.database(appContext).playlistOnlineEntryDao(),
+                        // 整表加入队列(混排):追加到当前队列尾部,不打断播放
+                        enqueueAll = { entries -> controller.enqueueEntries(entries) },
                     )
                 })
                 val playlists by playlistsModel.playlists.collectAsStateWithLifecycle(initialValue = emptyList())
@@ -103,6 +103,9 @@ class MainActivity : ComponentActivity() {
                 // 批量加入弹层托管(歌单批量 2026-12-07):与单曲 addSheetTrack 并行、天然互斥
                 // (选区禁滑出 → addSheetTrack 不可能同时置位);单曲链路代码零改动
                 var addSheetTracks by remember { mutableStateOf<BatchAddRequest?>(null) }
+                // 在线曲「+歌单」托管(v0.5.0 修订 3,与本地 addSheetTrack 同款范式、天然互斥):
+                // OnlinePane 长按滑出唯一入口;写入走 T5 混排原语(addOnlineTrack,存 songId 快照)
+                var addSheetSourceTrack by remember { mutableStateOf<SourceTrack?>(null) }
                 var batchWriting by remember { mutableStateOf(false) } // 批量写入态:下发两 Screen 供动作键禁用(S3)
                 fun showBatchToast(added: Int, existed: Int, name: String) {
                     // toast 三分支(评审 D3 硬性契约):全重复不能说「已加入 0 首」
@@ -118,7 +121,7 @@ class MainActivity : ComponentActivity() {
                 // 杀进程恢复 currentUri 来自快照 uri → 天然命中(播放/快照/恢复链路零改动)
                 var nowPlayingTrack by remember { mutableStateOf<TrackEntity?>(null) }
                 val nowPlayingLocalUri = playback.currentUri
-                    ?.takeUnless { it.startsWith(OnlineTrackId.URI_SCHEME + ":") }
+                    ?.takeIf { SubsonicIds.fromMediaId(playback.currentMediaId) == null }
                 LaunchedEffect(nowPlayingLocalUri) {
                     nowPlayingTrack = nowPlayingLocalUri?.let { uri ->
                         runCatching {
@@ -126,20 +129,6 @@ class MainActivity : ComponentActivity() {
                         }.getOrNull()
                     }
                 }
-
-                // 设置页 VM(M3 Task 7):音源配置读写 + 测试连接;配置保存后失效在线直链缓存
-                val settingsModel: SettingsViewModel = viewModel(initializer = {
-                    val appContext = applicationContext
-                    SettingsViewModel(
-                        store = ServiceLocator.sourceConfigStore(appContext),
-                        manager = ServiceLocator.sourceManager(appContext),
-                        transport = HttpUrlTransport(),
-                        onConfigChanged = {
-                            // appContext 已在闭包外解析为局部值,闭包只捕获 Application 上下文
-                            ServiceLocator.onlineUriResolver(appContext).clearCache()
-                        },
-                    )
-                })
 
                 // 歌词解析器(F3):lrc 生产端 = 同名.lrc / 同标题.lrc,文件 I/O 切 IO 线程
                 val lyricsResolver = remember {
@@ -165,11 +154,10 @@ class MainActivity : ComponentActivity() {
                         ?.let { track -> track.dataPath?.let { dp -> dp to track.title } }
                 }
 
-                // 在线歌词链最后一级(M3 Task 5):仅对 mplayer-src: 伪 uri 生效
+                // 在线歌词链最后一级(v0.5.0 Subsonic):仅对 sub: mediaId 生效
                 val onlineLyricsResolver = remember {
-                    OnlineLyrics { sourceId, trackId ->
-                        ServiceLocator.sourceManager(applicationContext)
-                            .fetchLyricsFor(sourceId, trackId)
+                    OnlineLyrics { songId ->
+                        ServiceLocator.subsonicRepository(applicationContext).fetchLyrics(songId)
                     }
                 }
 
@@ -189,6 +177,8 @@ class MainActivity : ComponentActivity() {
                             onPlaySource = { tracks, index -> controller.playSourceTracks(tracks, index) },
                             playback = playback,
                             onAddToPlaylist = { track -> addSheetTrack = track },
+                            // 在线曲长按 [+歌单](修订 3):MainActivity 单点托管分流(T6)
+                            onAddOnlineToPlaylist = { track -> addSheetSourceTrack = track },
                             miniBarVisible = miniBarVisible,
                             batchWriting = batchWriting,
                             onBatchAddToPlaylist = { ids, onFinished ->
@@ -203,14 +193,28 @@ class MainActivity : ComponentActivity() {
                             lookupDataPath = lookupTrackInfo,
                             onBack = { navigator.back() },
                             onOpenQueue = { navigator.open(Route.QueueEditor) },
-                            // [+ 歌单] 显隐同步判定(评审 C2 方案 b):currentUri 非在线前缀即显示,
-                            // 不等反查完成(避免异步闪烁);点按瞬间反查未完成为 no-op(单行唯一索引查询,亚毫秒级)
+                            // [+ 歌单] 入口按曲源分流(评审 C2 方案 b + 2026-12-30 F3):
+                            // 本地曲 = 现状查 DB;在线曲(sub: mediaId)= songId 快照入弹层,
+                            // 元数据取 PlaybackUiState(在线 MediaItem 自带,断点恢复同款);
+                            // 都不是(无曲目/异常)→ null 隐藏;点按瞬间反查未完成为 no-op(亚毫秒级)
                             onAddToPlaylist = if (nowPlayingLocalUri != null) {
                                 { addSheetTrack = nowPlayingTrack }
+                            } else if (SubsonicIds.fromMediaId(playback.currentMediaId) != null) {
+                                {
+                                    val songId = SubsonicIds.fromMediaId(playback.currentMediaId)
+                                    if (songId != null) {
+                                        addSheetSourceTrack = SourceTrack(
+                                            sourceId = SubsonicIds.SOURCE_ID,
+                                            trackId = songId,
+                                            title = playback.title ?: "在线曲目",
+                                            artist = playback.artist,
+                                        )
+                                    }
+                                }
                             } else {
                                 null
                             },
-                            onlineLyrics = { uri -> onlineLyricsResolver.resolve(uri) },
+                            onlineLyrics = { mediaId -> onlineLyricsResolver.resolve(mediaId) },
                         )
 
                         Route.QueueEditor -> QueueScreen(
@@ -220,7 +224,6 @@ class MainActivity : ComponentActivity() {
 
                         Route.Settings -> SettingsScreen(
                             onBack = { navigator.back() },
-                            model = settingsModel,
                         )
 
                         is Route.PlaylistDetail -> PlaylistDetailScreen(
@@ -230,7 +233,7 @@ class MainActivity : ComponentActivity() {
                                 .firstOrNull { it.id == (route as Route.PlaylistDetail).playlistId }
                                 ?.name ?: "歌单",
                             onBack = { navigator.back() },
-                            onPlayTrack = { tracks, index -> controller.playTracks(tracks, index) },
+                            onPlayEntries = { entries, index -> controller.playEntries(entries, index) },
                             playback = playback,
                             miniBarVisible = miniBarVisible,
                             batchWriting = batchWriting,
@@ -274,6 +277,28 @@ class MainActivity : ComponentActivity() {
                                 }
                             },
                             onDismiss = { addSheetTrack = null },
+                        )
+                    }
+
+                    // 在线曲「添加到歌单」弹层(v0.5.0 修订 3,T6):同一哑组件、平行托管实例;
+                    // 写入走 T5 混排原语(addOnlineTrackAsync/createEmptyAndAddOnlineAsync,存 songId 快照)
+                    addSheetSourceTrack?.let { track ->
+                        AddToPlaylistSheet(
+                            playlists = playlists,
+                            onPick = { playlist ->
+                                playlistsModel.addOnlineTrackAsync(playlist.id, track) {
+                                    showAddedToast(playlist.name)
+                                    addSheetSourceTrack = null
+                                }
+                            },
+                            onCreateAndAdd = { name ->
+                                // 评审 I3 同款:toast 用输入框名字;留原地不跳详情页
+                                playlistsModel.createEmptyAndAddOnlineAsync(name, track) {
+                                    showAddedToast(name)
+                                    addSheetSourceTrack = null
+                                }
+                            },
+                            onDismiss = { addSheetSourceTrack = null },
                         )
                     }
 

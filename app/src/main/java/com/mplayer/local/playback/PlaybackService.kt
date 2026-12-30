@@ -1,16 +1,18 @@
 package com.mplayer.local.playback
 
 import android.content.Intent
+import android.net.Uri
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
-import androidx.media3.datasource.ResolvingDataSource
+import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.MediaSession
@@ -18,6 +20,7 @@ import androidx.media3.session.MediaSessionService
 import com.mplayer.local.MainActivity
 import com.mplayer.local.ServiceLocator
 import com.mplayer.local.data.queue.QueueSnapshotCodec
+import com.mplayer.local.data.subsonic.SubsonicDefaults
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -30,7 +33,12 @@ import kotlin.random.Random
  * 播放前台服务(设计 F2):媒体通知、蓝牙 AVRCP、音频焦点、
  * 拔耳机暂停均由 Media3/MediaSession 机制提供;
  * 启动时从 DB 快照恢复队列,恢复为**暂停态**(设计 F2 断点恢复)。
- * M3 Task 5:媒体源工厂挂 [ResolvingDataSource],在线伪 uri 播放期换真直链。
+ * v0.5.0:在线曲 uri = 拼好的 stream URL(长期有效),回归普通 ProgressiveMediaSource
+ * 直播 URL——ResolvingDataSource 懒解析管线随旧多源时代拆除。
+ * 2026-12-30 缓存功能(三轮评审+对抗性复审通过):数据源层透明渐进缓存——
+ * CacheDataSource 套 http 上游(file:// 本地曲走 FileDataSource 分支天然绕过,零代码分支);
+ * 缓存键 = id@maxBitRate@t 凭据指纹([cacheKeyFor],R1:改密毒缓存隔离);播放错误
+ * 清当前键自愈(R2:服务器删歌残留条目防永久毒缓存)。
  */
 @androidx.annotation.OptIn(UnstableApi::class)
 class PlaybackService : MediaSessionService() {
@@ -44,6 +52,8 @@ class PlaybackService : MediaSessionService() {
 
     override fun onCreate() {
         super.onCreate()
+        // 在线播放磁盘缓存(v0.5.1 设计):ServiceLocator 进程级单例;键见 [cacheKeyFor]
+        val cache = ServiceLocator.subsonicCache(this)
         val player = ExoPlayer.Builder(this)
             .setAudioAttributes(
                 AudioAttributes.Builder()
@@ -55,24 +65,41 @@ class PlaybackService : MediaSessionService() {
             .setHandleAudioBecomingNoisy(true)
             // 评审修复(建议 8):锁屏休眠时保持 CPU/网络唤醒,在线流后台播放不断流
             .setWakeMode(C.WAKE_MODE_NETWORK)
-            // 懒解析管线(M3 Task 5):在线曲 uri=mplayer-src 伪协议,
-            // 播放期 ResolvingDataSource 在 loader 线程换真直链;本地曲原样透传。
-            // Factory 链式写法保证每次 createDataSource 产出全新实例(DataSource 一次性使用);
-            // http 委托 DefaultHttpDataSource:允许跨协议重定向(直链常见 https→http 302),UA 与 HttpUrlTransport 一致
+            // 播放管线(2026-12-30 缓存版):CacheDataSource 包 http 上游,命中段走磁盘、
+            // 未命中段回源并顺带落盘;file:// 本地曲由 DefaultDataSource 分支处理不进缓存;
+            // http 委托 DefaultHttpDataSource:允许跨协议重定向(CF 边缘常见 https→https
+            // 换域),UA 与 HttpUrlTransport 一致
             .setMediaSourceFactory(
                 DefaultMediaSourceFactory(
-                    ResolvingDataSource.Factory(
-                        DefaultDataSource.Factory(
-                            this,
-                            DefaultHttpDataSource.Factory()
-                                .setUserAgent("M_PLAYER/0.1")
-                                .setAllowCrossProtocolRedirects(true),
-                        ),
-                        ServiceLocator.onlineUriResolver(this),
+                    DefaultDataSource.Factory(
+                        this,
+                        CacheDataSource.Factory()
+                            .setCache(cache)
+                            .setUpstreamDataSourceFactory(
+                                DefaultHttpDataSource.Factory()
+                                    .setUserAgent("M_PLAYER/0.1")
+                                    .setAllowCrossProtocolRedirects(true),
+                            )
+                            .setCacheKeyFactory { dataSpec -> cacheKeyFor(dataSpec.uri) },
                     ),
                 ),
             )
             .build()
+        // R2 自愈(对抗性复审):服务器删歌 → 200+错误 body 被 200 视为成功缓存 →
+        // 该条目永久播不出;播放错误时清当前条目缓存键兜底。removeResource 是磁盘 I/O,
+        // 切 IO 线程(与 persistSnapshotBestEffort 同款独立 scope);网络抖动误伤的
+        // 部分缓存由重播自然重建,正确性 > 缓存效率
+        player.addListener(
+            object : Player.Listener {
+                override fun onPlayerError(error: PlaybackException) {
+                    val uri = player.currentMediaItem?.localConfiguration?.uri ?: return
+                    val key = cacheKeyFor(uri)
+                    CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+                        runCatching { cache.removeResource(key) }
+                    }
+                }
+            },
+        )
         // Session 侧 player 用队尾环回包装(2026-12-29 修复后半):通知栏/锁屏/蓝牙 AVRCP
         // 的「下一首」由 MediaSession 直达此 player,不经 app 侧 PlaybackController.next()
         val sessionPlayer = QueueEndLoopPlayer(player)
@@ -116,6 +143,22 @@ class PlaybackService : MediaSessionService() {
         serviceScope.launch { restoreQueue(player) }
     }
 
+    /**
+     * 流 URL 缓存键(设计 R1):`id@maxBitRate@t` 三段。
+     * - `t`(凭据指纹 = md5(pass+salt(songId)),依赖 stream salt 确定性派生):
+     *   同密码同歌 → 键稳定命中;服务器改密 → t 全变 → 旧键孤儿化被 LRU 淘汰,
+     *   毒缓存(200+错误 body)永不命中;
+     * - `id`:songId 显式入键,防 12 位 salt 理论撞车(48 位生日界)跨歌污染;
+     * - `maxBitRate`:码率入键(当前恒 128,未来若有音质档位不串缓存)。
+     * 非流 URL(防御性回落;当前 app 内不存在)→ URI 字符串原样作键。
+     */
+    private fun cacheKeyFor(uri: Uri): String {
+        val id = uri.getQueryParameter("id")
+        val token = uri.getQueryParameter("t")
+        val rate = uri.getQueryParameter("maxBitRate")
+        return if (id != null && token != null && rate != null) "$id@$rate@$token" else uri.toString()
+    }
+
     private suspend fun restoreQueue(player: Player) {
         // 守卫(评审 I6):用户已先点歌/controller 已介入时放弃恢复,避免旧快照顶掉新队列
         if (player.playbackState != Player.STATE_IDLE || player.mediaItemCount > 0) return
@@ -125,9 +168,19 @@ class PlaybackService : MediaSessionService() {
         }.getOrNull() ?: return
         val snapshot = QueueSnapshotCodec.decode(entity.payload) ?: return
 
-        // uri 探测为磁盘 I/O,切 IO 线程(评审 I7);player 变更回 Main
+        // uri 探测为磁盘 I/O,切 IO 线程(评审 I7);在线 URL 重拼为纯字符串拼接,同场安全;
+        // player 变更回 Main。未配置构建(CI 无 Secrets)不重拼:在线条目保留快照原 URL,
+        // requireConfig() 的 fail-fast 不进恢复路径(否则恢复流程被配置异常炸掉)
         val restored = withContext(Dispatchers.IO) {
-            QueueRestore.restore(snapshot, AndroidUriReadable(this@PlaybackService))
+            QueueRestore.restore(
+                snapshot,
+                AndroidUriReadable(this@PlaybackService),
+                streamUrlOf = if (SubsonicDefaults.isConfigured) {
+                    { songId -> ServiceLocator.subsonicRepository(this@PlaybackService).streamUrl(songId) }
+                } else {
+                    null
+                },
+            )
         } ?: return
 
         val items = restored.trackUris.mapIndexed { i, uri ->
@@ -139,7 +192,7 @@ class PlaybackService : MediaSessionService() {
                         .setArtist(restored.artists.getOrNull(i))
                         .build(),
                 )
-            // 在线条目回挂 src: mediaId(队列快照再捕获用);本地曲不设(Media3 自动生成)
+            // 在线条目回挂 sub: mediaId(队列快照再捕获用);本地曲不设(Media3 自动生成)
             restored.mediaIds.getOrNull(i)?.let { builder.setMediaId(it) }
             builder.build()
         }

@@ -1,7 +1,7 @@
 package com.mplayer.local.playback
 
 import com.mplayer.local.data.queue.QueueSnapshot
-import com.mplayer.local.data.source.OnlineTrackId
+import com.mplayer.local.data.subsonic.SubsonicIds
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -110,17 +110,18 @@ class QueueRestoreTest {
         assertEquals(0, restored!!.positionMs)
     }
 
-    // ---- mediaIds 感知(Task 5:在线曲跳过本地可读性探测) ----
+    // ---- mediaIds 感知(v0.5.0:在线曲 `sub:` 跳过本地可读性探测;URL 恢复期重拼) ----
 
-    private val pseudoUri = OnlineTrackId.pseudoUri("jamendo", "42")
-    private val onlineMediaId = OnlineTrackId.mediaId("jamendo", "42")
+    /** 快照里的旧 stream URL(服务地址/密码可变,仅兜底)。 */
+    private val snapshotUri = "http://old-host:4533/rest/stream.view?u=u&id=42"
+    private val onlineMediaId = SubsonicIds.mediaId("42")
 
     @Test
     fun online_entries_skip_readable_check_and_are_kept() {
-        // 伪 uri 本就不可读(canRead 全 false):带 src: mediaId 的条目须保留
+        // stream URL 本就可能不可读(canRead 全 false):带 sub: mediaId 的条目须保留
         val restored = QueueRestore.restore(
             QueueSnapshot(
-                trackUris = listOf(pseudoUri),
+                trackUris = listOf(snapshotUri),
                 currentIndex = 0,
                 positionMs = 0,
                 repeatMode = 0,
@@ -129,8 +130,43 @@ class QueueRestoreTest {
             ),
             UriReadable { false },
         )
-        assertEquals(listOf(pseudoUri), restored!!.trackUris)
+        assertEquals(listOf(snapshotUri), restored!!.trackUris)
         assertEquals(listOf(onlineMediaId), restored.mediaIds)
+    }
+
+    @Test
+    fun online_urls_are_rebuilt_with_injected_stream_url_of() {
+        // 恢复期重拼:按当前配置拼新 URL(评审修订 1;服务地址/密码变更后旧快照仍可用)
+        val restored = QueueRestore.restore(
+            QueueSnapshot(
+                trackUris = listOf(snapshotUri),
+                currentIndex = 0,
+                positionMs = 0,
+                repeatMode = 0,
+                shuffleOn = false,
+                mediaIds = listOf(onlineMediaId),
+            ),
+            UriReadable { false },
+            streamUrlOf = { songId -> "http://new-host/rest/stream.view?u=u&id=$songId" },
+        )
+        assertEquals(listOf("http://new-host/rest/stream.view?u=u&id=42"), restored!!.trackUris)
+    }
+
+    @Test
+    fun online_urls_keep_snapshot_uri_when_stream_url_of_absent() {
+        // streamUrlOf = null(测试缺省/未配置构建):在线条目保留快照原 URL
+        val restored = QueueRestore.restore(
+            QueueSnapshot(
+                trackUris = listOf(snapshotUri),
+                currentIndex = 0,
+                positionMs = 0,
+                repeatMode = 0,
+                shuffleOn = false,
+                mediaIds = listOf(onlineMediaId),
+            ),
+            UriReadable { false },
+        )
+        assertEquals(listOf(snapshotUri), restored!!.trackUris)
     }
 
     @Test
@@ -138,7 +174,7 @@ class QueueRestoreTest {
         // 混合队列:本地条目仍走 readable,坏本地剔除,在线条目无视探测保留
         val restored = QueueRestore.restore(
             QueueSnapshot(
-                trackUris = listOf("u://dead", pseudoUri, "u://ok"),
+                trackUris = listOf("u://dead", snapshotUri, "u://ok"),
                 currentIndex = 0,
                 positionMs = 0,
                 repeatMode = 0,
@@ -148,7 +184,7 @@ class QueueRestoreTest {
             ),
             UriReadable { it == "u://ok" },
         )
-        assertEquals(listOf(pseudoUri, "u://ok"), restored!!.trackUris)
+        assertEquals(listOf(snapshotUri, "u://ok"), restored!!.trackUris)
         assertEquals(listOf(onlineMediaId, null), restored.mediaIds)
         assertEquals(listOf("b", "c"), restored.titles)
     }
@@ -158,7 +194,7 @@ class QueueRestoreTest {
         // [local(死), online, local-ok] index=2 → good=[online, local-ok],currentIndex 前移到 1
         val restored = QueueRestore.restore(
             QueueSnapshot(
-                trackUris = listOf("u://dead", pseudoUri, "u://ok"),
+                trackUris = listOf("u://dead", snapshotUri, "u://ok"),
                 currentIndex = 2,
                 positionMs = 0,
                 repeatMode = 0,
@@ -167,7 +203,7 @@ class QueueRestoreTest {
             ),
             UriReadable { it == "u://ok" },
         )
-        assertEquals(listOf(pseudoUri, "u://ok"), restored!!.trackUris)
+        assertEquals(listOf(snapshotUri, "u://ok"), restored!!.trackUris)
         assertEquals(1, restored.currentIndex)
     }
 
@@ -176,16 +212,36 @@ class QueueRestoreTest {
         // 全在线队列:剔除语义不变,越界 index 照旧钳制
         val restored = QueueRestore.restore(
             QueueSnapshot(
-                trackUris = listOf(pseudoUri, OnlineTrackId.pseudoUri("webdav", "a/b")),
+                trackUris = listOf(snapshotUri, "http://old-host/other"),
                 currentIndex = 99,
                 positionMs = 0,
                 repeatMode = 0,
                 shuffleOn = false,
-                mediaIds = listOf(onlineMediaId, "src:webdav:a/b"),
+                mediaIds = listOf(onlineMediaId, SubsonicIds.mediaId("ab")),
             ),
             UriReadable { false },
         )
         assertEquals(1, restored!!.currentIndex)
+    }
+
+    @Test
+    fun legacy_src_media_ids_are_silently_dropped() {
+        // v0.5.0 前快照:src: 形态 mediaId 无法识别 → 按本地探测 → 伪 uri 必不可读 →
+        // 自动静默剔除(评审修订 1,无需专用代码);其后本地条目照常保留
+        val restored = QueueRestore.restore(
+            QueueSnapshot(
+                trackUris = listOf("mplayer-src://jamendo/42", "u://ok"),
+                currentIndex = 1,
+                positionMs = 0,
+                repeatMode = 0,
+                shuffleOn = false,
+                mediaIds = listOf("src:jamendo:42", null),
+            ),
+            UriReadable { it == "u://ok" },
+        )
+        assertEquals(listOf("u://ok"), restored!!.trackUris)
+        assertEquals(listOf<String?>(null), restored.mediaIds)
+        assertEquals(0, restored.currentIndex) // 剔除发生在 index 之前 → 前移
     }
 
     @Test

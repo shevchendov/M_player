@@ -18,9 +18,10 @@ class SourceTagConverter {
         TrackEntity::class,
         PlaylistEntity::class,
         PlaylistEntryEntity::class,
+        PlaylistOnlineEntryEntity::class,
         QueueSnapshotEntity::class,
     ],
-    version = 2,
+    version = 3,
     exportSchema = true,
 )
 @TypeConverters(SourceTagConverter::class)
@@ -28,6 +29,7 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun trackDao(): TrackDao
     abstract fun playlistDao(): PlaylistDao
     abstract fun playlistEntryDao(): PlaylistEntryDao
+    abstract fun playlistOnlineEntryDao(): PlaylistOnlineEntryDao
     abstract fun queueSnapshotDao(): QueueSnapshotDao
 
     companion object {

@@ -2,7 +2,9 @@ package com.mplayer.local.ui.playlist
 
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -28,18 +30,26 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.foundation.layout.RowScope
+import com.mplayer.local.data.db.PlaylistOnlineEntryEntity
 import com.mplayer.local.data.db.TrackEntity
+import com.mplayer.local.data.subsonic.SubsonicIds
+import com.mplayer.local.playback.PlayEntry
 import com.mplayer.local.playback.PlaybackUiState
 import com.mplayer.local.playback.currentTrackIndexIn
 import com.mplayer.local.playback.isCurrentTrack
 import com.mplayer.local.ui.components.BottomListPadding
+import com.mplayer.local.ui.components.RevealAction
+import com.mplayer.local.ui.components.RevealableRow
 import com.mplayer.local.ui.components.SelectionBar
 import com.mplayer.local.ui.components.SelectionBarHeight
 import com.mplayer.local.ui.components.TapText
 import com.mplayer.local.ui.components.TrackRow
+import com.mplayer.local.ui.components.formatTime
 import com.mplayer.local.ui.theme.HorizontalRule
 import com.mplayer.local.ui.theme.MplayerTheme
 import com.mplayer.local.ui.theme.MplayerType
@@ -50,6 +60,8 @@ import com.mplayer.local.ui.theme.MplayerType
  * 批量选区(歌单批量 2026-12-07):[选择] 进选区 → 批量移出 / 加入其他歌单(范围 B);
  * 返回定位(R6/R7):进组合首次定位到正播的歌,切歌不跟随;
  * 加歌入口(加歌 2026-12-08):播放全部行右置 [加歌] 弹选歌器(spec R1-R8 修订,空歌单走空态入口)。
+ * v0.5.0 修订 3/5:本地/在线混排 —— 在线行展示加歌时快照元数据 + 「[在线] 」前缀,
+ * 点播/播放全部走 onPlayEntries 混排通道;长按 [移出] 同款;批量选区仍限本地行(在线行不参与)。
  */
 @Composable
 fun PlaylistDetailScreen(
@@ -57,31 +69,38 @@ fun PlaylistDetailScreen(
     model: PlaylistsViewModel,
     playlistName: String,
     onBack: () -> Unit,
-    onPlayTrack: (List<TrackEntity>, Int) -> Unit,
+    onPlayEntries: (List<PlayEntry>, Int) -> Unit,
     playback: PlaybackUiState = PlaybackUiState(),
     // ---- 批量选区(歌单批量 2026-12-07):MainActivity 单点下发/上抛 ----
     miniBarVisible: Boolean = false,
     batchWriting: Boolean = false,
     onBatchAddToPlaylist: ((trackIds: List<Long>, onFinished: (Int, Int) -> Unit) -> Unit)? = null,
 ) {
-    val entries by model.entriesWithTracks(playlistId).collectAsStateWithLifecycle(initialValue = emptyList())
+    val rows by model.detailRows(playlistId).collectAsStateWithLifecycle(initialValue = emptyList())
     val context = LocalContext.current
     val c = MplayerTheme.colors
-    // track 与其 entry 配对后按下标遍历,点播索引与列表严格对齐(终审 M3)
-    val rows = entries.mapNotNull { e -> e.track?.let { t -> e to t } }
-    val tracks = rows.map { it.second }
+    // 选区/批量/加歌器所需的本地 TrackEntity 列表(修订 3:批量限本地);
+    // 行本身按混排序渲染,本地 tracks 仅是「可批量操作子集」,顺序不承担展示职责
+    val localTracks = rows.mapNotNull { it.local?.track }
+    val playEntriesList = rows.mapNotNull { it.toPlayEntry() }
 
     // 返回定位(R6/R7):进组合首次定位到正在播放的歌,之后切歌不跟随;
-    // key 必含 tracks——从播放页返回时 currentUri 早已就绪而 entries Flow 首发稍晚,
+    // key 必含 rows——从播放页返回时 playback 早已就绪而 rows Flow 首发稍晚,
     // 仅 key currentUri 会在空列表首跑(索引 -1 不定位)且不再重触发 → 定位静默失效(复审 P0);
-    // 首个非空列表即终判 located——正播不属本歌单(R7)时不等后续 currentUri 变化,
-    // 否则本页点播会触发定位把被点行强滚置顶(终审 M-1)
+    // 首个非空列表即终判 located——正播不属本歌单(R7)时不等后续变化;
+    // 匹配:本地行按 sourceUri 精确相等(既有),在线行按 currentMediaId == sub:<songId>
     val listState = rememberLazyListState()
     var located by remember { mutableStateOf(false) }
-    LaunchedEffect(playback.currentUri, tracks) {
-        if (located || tracks.isEmpty()) return@LaunchedEffect
+    LaunchedEffect(playback.currentUri, playback.currentMediaId, rows) {
+        if (located || rows.isEmpty()) return@LaunchedEffect
         located = true
-        val i = currentTrackIndexIn(tracks, playback)
+        val i = rows.indexOfFirst { r ->
+            when {
+                r.local?.track != null -> playback.isCurrentTrack(r.local.track.sourceUri)
+                r.online != null -> playback.currentMediaId == SubsonicIds.mediaId(r.online.songId)
+                else -> false
+            }
+        }
         if (i >= 0) {
             listState.scrollToItem(i)
         }
@@ -100,9 +119,14 @@ fun PlaylistDetailScreen(
         selectedIds = if (id in selectedIds) selectedIds - id else selectedIds + id
     }
 
-    // 长按滑出(长按统一 2026-12-08,R2/R4):pane 级单行展开,键 = 条目 trackId;
+    // 长按滑出(长按统一 2026-12-08,R2/R4):pane 级单行展开,键 = 行独立键
+    // (本地 "L:<trackId>" / 在线 "O:<songId>",两表键空间不同源,防撞号);混排行 revealKey 帮手
     // 收起契约对齐乐库:点展开行收起 / 滚动收起 / 背景点按收起 / 进选区收起
-    var revealedKey by remember { mutableStateOf<Long?>(null) }
+    var revealedKey by remember { mutableStateOf<String?>(null) }
+    fun revealKeyOf(row: PlaylistDetailRow): String = when {
+        row.local != null -> "L:${row.local.entry.trackId}"
+        else -> "O:${row.online?.songId}"
+    }
 
     // D4:返回键=退选区(详情页无既有 BackHandler,本处晚于 MainActivity:74 注册 → 选区优先,退完才弹路由栈)
     BackHandler(enabled = selectMode) { exitSelection() }
@@ -112,16 +136,17 @@ fun PlaylistDetailScreen(
         if (listState.isScrollInProgress) revealedKey = null
     }
 
-    // D5 幽灵修剪:条目被移出/曲目被删后选区自动收缩,n/m 恒真实(技术评审 I3)
+    // D5 幽灵修剪:条目被移出/曲目被删后选区自动收缩,n/m 恒真实(技术评审 I3);
+    // 在线行不参与选区(修订 3 边界),修剪只看本地行 id
     LaunchedEffect(rows) {
-        if (selectMode) selectedIds = selectedIds intersect rows.map { it.second.id }.toSet()
+        if (selectMode) selectedIds = selectedIds intersect rows.mapNotNull { it.local?.track?.id }.toSet()
     }
 
     // 加歌弹层(R7 本地托管,A2 豁免理由见 spec §4):pickerTracks=null 不渲染弹层;
     // 每次点入口重拉全库(会话内曲库变动自愈);关闭后 pickerOpen=false,勾选随弹层组合销毁清零(R3)
     var pickerOpen by remember { mutableStateOf(false) }
     var pickerTracks by remember { mutableStateOf<List<TrackEntity>?>(null) }
-    val existingIdSet = remember(tracks) { tracks.map { it.id }.toSet() } // R4:已在集合,entries 现成派生零查询
+    val existingIdSet = remember(localTracks) { localTracks.map { it.id }.toSet() } // R4:已在集合,本地行现成派生零查询
     val openPicker: () -> Unit = {
         pickerOpen = true
         model.libraryTracksAsync { pickerTracks = it }
@@ -176,7 +201,7 @@ fun PlaylistDetailScreen(
                                 .clickable(
                                     interactionSource = remember { MutableInteractionSource() },
                                     indication = null,
-                                ) { onPlayTrack(tracks, 0) },
+                                ) { onPlayEntries(playEntriesList, 0) },
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(text = "▶", style = MplayerType.screenTitle, color = c.ink)
@@ -187,7 +212,7 @@ fun PlaylistDetailScreen(
                                 maxLines = 1,
                             )
                             Text(
-                                text = " · ${tracks.size} 首", // R10:可播曲目数,与播放行为一致
+                                text = " · ${playEntriesList.size} 首", // R10:可播曲目数(混排),与播放行为一致
                                 style = MplayerType.sectionTab,
                                 color = c.inkDim,
                             )
@@ -207,7 +232,8 @@ fun PlaylistDetailScreen(
                             modifier = Modifier.padding(end = 12.dp),
                         )
                     }
-                    // M4:此处必有行(整行以 rows.isNotEmpty() 为门),[选择] 逻辑原样迁移自标题行
+                    // M4:此处必有行(整行以 rows.isNotEmpty() 为门),[选择] 逻辑原样迁移自标题行;
+                    // 全选锚点 = 本地行(修订 3:在线行不参与批量选区)
                     TapText(
                         text = if (selectMode) "[全选]" else "[选择]",
                         style = MplayerType.sectionTab,
@@ -216,10 +242,10 @@ fun PlaylistDetailScreen(
                             if (!selectMode) {
                                 selectMode = true
                                 revealedKey = null // R4⑤:进选区收起展开行(乐库 enterSelection 同款)
-                            } else if (selectedIds.size == tracks.size) {
+                            } else if (selectedIds.size == localTracks.size) {
                                 selectedIds = emptySet() // D6:全选再点=清空
                             } else {
-                                selectedIds = tracks.map { it.id }.toSet()
+                                selectedIds = localTracks.map { it.id }.toSet()
                             }
                         },
                     )
@@ -246,31 +272,56 @@ fun PlaylistDetailScreen(
                         bottom = if (selectMode) BottomListPadding + SelectionBarHeight + 16.dp else BottomListPadding,
                     ),
                 ) {
-                    itemsIndexed(rows) { i, (entry, track) ->
-                        // 长按滑出(长按统一 2026-12-08,R2/R6):滑出 [移出] 替代原行尾常驻按钮;
-                        // 展开态点行仅收起不试播(R4②);选区态长按由 TrackRow 内置禁用(D2)
-                        val revealRow: () -> Unit = { revealedKey = entry.entry.trackId }
-                        TrackRow(
-                            i,
-                            track,
-                            onClick = {
-                                if (revealedKey == entry.entry.trackId) revealedKey = null else onPlayTrack(tracks, i)
-                            },
-                            onLongClick = revealRow,
-                            revealed = revealedKey == entry.entry.trackId,
-                            onDelete = {
-                                revealedKey = null
-                                model.removeEntryAsync(playlistId, entry.entry.trackId) {
-                                    Toast.makeText(context, "已移出", Toast.LENGTH_SHORT).show()
-                                }
-                            },
-                            deleteLabel = "移出",
-                            isCurrent = playback.isCurrentTrack(track.sourceUri),
-                            currentPaused = !playback.isPlaying,
-                            selectMode = selectMode,
-                            selected = track.id in selectedIds,
-                            onToggleSelect = { toggleSelect(track.id) },
-                        )
+                    itemsIndexed(rows) { i, row ->
+                        val rowKey = revealKeyOf(row)
+                        val local = row.local
+                        val online = row.online
+                        if (local?.track != null) {
+                            // 本地行:原样 TrackRow(选区/长按滑出全保留)
+                            val track = local.track
+                            TrackRow(
+                                i,
+                                track,
+                                onClick = {
+                                    if (revealedKey == rowKey) revealedKey = null else onPlayEntries(playEntriesList, i)
+                                },
+                                onLongClick = { revealedKey = rowKey },
+                                revealed = revealedKey == rowKey,
+                                onDelete = {
+                                    revealedKey = null
+                                    model.removeEntryAsync(playlistId, local.entry.trackId) {
+                                        Toast.makeText(context, "已移出", Toast.LENGTH_SHORT).show()
+                                    }
+                                },
+                                deleteLabel = "移出",
+                                isCurrent = playback.isCurrentTrack(track.sourceUri),
+                                currentPaused = !playback.isPlaying,
+                                selectMode = selectMode,
+                                selected = track.id in selectedIds,
+                                onToggleSelect = { toggleSelect(track.id) },
+                            )
+                        } else if (online != null) {
+                            // 在线行(v0.5.0 修订 3):快照元数据 + [在线] 前缀;点播走混排通道;
+                            // 长按滑出 [移出] 同款;批量选区不参与(点行在选区态 no-op)
+                            OnlineEntryRow(
+                                i,
+                                online,
+                                isCurrent = playback.currentMediaId == SubsonicIds.mediaId(online.songId),
+                                currentPaused = !playback.isPlaying,
+                                selectMode = selectMode,
+                                revealed = revealedKey == rowKey,
+                                onClick = {
+                                    if (revealedKey == rowKey) revealedKey = null else onPlayEntries(playEntriesList, i)
+                                },
+                                onLongClick = { revealedKey = rowKey },
+                                onRemove = {
+                                    revealedKey = null
+                                    model.removeOnlineEntryAsync(playlistId, online.songId) {
+                                        Toast.makeText(context, "已移出", Toast.LENGTH_SHORT).show()
+                                    }
+                                },
+                            )
+                        }
                         HorizontalRule()
                     }
                 }
@@ -279,7 +330,7 @@ fun PlaylistDetailScreen(
 
         if (selectMode) {
             SelectionBar(
-                countText = "已选 ${selectedIds.size}/${tracks.size}", // S6 n/m 锚点
+                countText = "已选 ${selectedIds.size}/${localTracks.size}", // S6 n/m 锚点(批量限本地)
                 miniBarVisible = miniBarVisible,
                 onCancel = { exitSelection() },
                 modifier = Modifier.align(Alignment.BottomCenter),
@@ -356,5 +407,75 @@ private fun AddSongsEntry(onClick: () -> Unit) {
             style = MplayerType.sectionTab,
             color = c.ink,
         )
+    }
+}
+
+/**
+ * 歌单在线行(v0.5.0 修订 3/5):元数据取加歌时快照(零网络),标题带「[在线] 」前缀
+ * (QueueScreen 同款装饰);点播走混排通道,长按滑出 [移出](手势/视觉对齐 TrackRow 长按分支);
+ * 选区态死行(D2:两套范式不打架;修订 3 批量限本地)——点行 no-op、无长按、无勾选框。
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun OnlineEntryRow(
+    index: Int,
+    entry: PlaylistOnlineEntryEntity,
+    isCurrent: Boolean,
+    currentPaused: Boolean,
+    selectMode: Boolean,
+    revealed: Boolean,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit,
+    onRemove: () -> Unit,
+) {
+    val c = MplayerTheme.colors
+    val rowClick: () -> Unit = if (selectMode) ({}) else onClick
+    val rowLongClick: (() -> Unit)? = if (selectMode) null else onLongClick
+
+    // 行内容(局部扩展函数:weight 是 RowScope 扩展,非 receiver 函数解析不到)
+    @Composable
+    fun RowScope.Content() {
+        // 序号/播放指示符列 + 标题/艺术家 + 时长(视觉对齐 TrackRow.TrackRowContent)
+        Text(
+            if (isCurrent) (if (currentPaused) "‖" else "▶\uFE0E") else "%02d".format(index + 1),
+            style = MplayerType.trackMeta,
+            color = if (isCurrent) c.ink else c.inkDim,
+            maxLines = 1,
+            modifier = Modifier.width(28.dp),
+        )
+        Column(Modifier.weight(1f)) {
+            Text(
+                text = "[在线] ${entry.title}",
+                style = if (isCurrent) MplayerType.trackTitle.copy(fontWeight = FontWeight.Bold) else MplayerType.trackTitle,
+                color = c.ink,
+                maxLines = 1,
+            )
+            Text(entry.artist ?: "—", style = MplayerType.trackMeta, color = c.inkDim, maxLines = 1)
+        }
+        Text(formatTime(entry.durationMs), style = MplayerType.time, color = c.inkDim)
+    }
+
+    if (selectMode) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .clickable(onClick = rowClick)
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Content()
+        }
+    } else {
+        RevealableRow(revealed = revealed, actions = listOf(RevealAction("移出", onRemove))) {
+            Row(
+                Modifier
+                    .weight(1f)
+                    .combinedClickable(onClick = rowClick, onLongClick = rowLongClick)
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Content()
+            }
+        }
     }
 }

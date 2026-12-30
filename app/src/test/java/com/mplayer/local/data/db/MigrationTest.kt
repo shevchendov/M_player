@@ -76,9 +76,11 @@ class MigrationTest {
             db.version = 1
         }
 
-        // Room 打开即执行迁移;迁移后 schema 与实体不符会直接抛 IllegalStateException
+        // Room 打开即执行迁移;迁移后 schema 与实体不符会直接抛 IllegalStateException。
+        // v3 起实体含 playlist_online_entries(target version=3),须注册全量迁移路径(1→2→3 级联);
+        // 2→3 是纯新增表零数据迁移,v1→v2 数据保全断言语义不变
         val db = Room.databaseBuilder(context, AppDatabase::class.java, dbName)
-            .addMigrations(MIGRATION_1_2)
+            .addMigrations(*ALL_MIGRATIONS)
             .allowMainThreadQueries()
             .build()
 

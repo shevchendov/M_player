@@ -26,5 +26,5 @@ class NowPlayingLocateTest {
         assertEquals(-1, currentTrackIndexIn(emptyList(), state))
 
     @Test fun `在线曲不误匹配`() =
-        assertEquals(-1, currentTrackIndexIn(listOf(track(LOCAL)), PlaybackUiState(currentUri = "mplayer-src://jamendo/42")))
+        assertEquals(-1, currentTrackIndexIn(listOf(track(LOCAL)), PlaybackUiState(currentUri = "http://host:4533/rest/stream?u=u&id=42")))
 }

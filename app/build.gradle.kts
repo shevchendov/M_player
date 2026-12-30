@@ -23,6 +23,76 @@ val releaseVersionName: String =
         ?: git("describe", "--tags", "--abbrev=0").removePrefix("v").ifEmpty { null }
         ?: "0.1.0"
 
+// —— Subsonic 内置配置注入(设计 §八/§十一 R5):local.properties 真值 → 构建期生成 Kotlin 源 ——
+// 生成至 build/generated/subsonic/(严禁落 src/,T2 验收含 git status 实证);
+// 缺键生成 fail-fast 占位:在线域运行时显式失败,本地域功能不受影响;
+// CI 从 GitHub Secrets 注入(不入库,repo 为 public,账密严禁明文)。
+val localProps = Properties().apply {
+    val f = rootProject.file("local.properties")
+    if (f.exists()) f.inputStream().use { load(it) }
+}
+val subsonicUrlProp = localProps.getProperty("SUBSONIC_URL") ?: ""
+val subsonicUserProp = localProps.getProperty("SUBSONIC_USER") ?: ""
+val subsonicPasswordProp = localProps.getProperty("SUBSONIC_PASSWORD") ?: ""
+
+/** 生成 SubsonicDefaults.kt(AGP 9 Variant API 范式:DirectoryProperty 输出 + addGeneratedSourceDirectory 接线)。 */
+abstract class GenerateSubsonicDefaultsTask : DefaultTask() {
+    @get:Input abstract val configUrl: Property<String>
+    @get:Input abstract val configUser: Property<String>
+    @get:Input abstract val configPassword: Property<String>
+    @get:OutputDirectory abstract val outputDir: DirectoryProperty
+
+    @TaskAction
+    fun generate() {
+        fun esc(s: String): String =
+            s.replace("\\", "\\\\").replace("\"", "\\\"").replace("$", "\\$")
+                .replace("\r", "\\r").replace("\n", "\\n")
+        val pkgDir = outputDir.asFile.get().resolve("com/mplayer/local/data/subsonic")
+        pkgDir.mkdirs()
+        val src = buildString {
+            appendLine("package com.mplayer.local.data.subsonic")
+            appendLine()
+            appendLine("/**")
+            appendLine(" * 内置配置常量(构建期生成,勿手写勿提交——gradle generateSubsonicDefaults 产出至 build/generated/subsonic/)。")
+            appendLine(" * 真值来源:本机 local.properties 的 SUBSONIC_URL/SUBSONIC_USER/SUBSONIC_PASSWORD,CI 走 GitHub Secrets。")
+            appendLine(" * 缺键生成 fail-fast 占位:isConfigured=false,requireConfig() 运行时显式失败(设计 §十一 R5)。")
+            appendLine(" */")
+            appendLine("object SubsonicDefaults {")
+            appendLine("    const val BASE_URL = \"${esc(configUrl.get())}\"")
+            appendLine("    const val USER = \"${esc(configUser.get())}\"")
+            appendLine("    const val PASSWORD = \"${esc(configPassword.get())}\"")
+            appendLine("    const val CLIENT = \"M_PLAYER\"")
+            appendLine("    const val API_VERSION = \"1.16.1\"")
+            appendLine()
+            appendLine("    val isConfigured: Boolean")
+            appendLine("        get() = BASE_URL.isNotBlank() && USER.isNotBlank() && PASSWORD.isNotBlank()")
+            appendLine()
+            appendLine("    /** 在线域唯一入口:未注入即 fail-fast(本地域功能不受影响)。 */")
+            appendLine("    fun requireConfig(): Triple<String, String, String> {")
+            appendLine("        check(isConfigured) { \"Subsonic 配置未注入: 本机配 local.properties 的 SUBSONIC_* 或 CI 配 GitHub Secrets\" }")
+            appendLine("        return Triple(BASE_URL, USER, PASSWORD)")
+            appendLine("    }")
+            appendLine("}")
+        }
+        pkgDir.resolve("SubsonicDefaults.kt").writeText(src)
+    }
+}
+
+val generateSubsonicDefaults = tasks.register<GenerateSubsonicDefaultsTask>("generateSubsonicDefaults") {
+    configUrl.set(subsonicUrlProp)
+    configUser.set(subsonicUserProp)
+    configPassword.set(subsonicPasswordProp)
+    outputDir.set(layout.buildDirectory.dir("generated/subsonic"))
+}
+
+androidComponents {
+    onVariants { variant ->
+        // 生成目录挂进 java 源集:Gradle 携带隐式任务依赖(Kotlin 编译前必先生成);
+        // KGP 会把 android java srcDirs 并入 Kotlin 源集(项目源码即走 java/ 目录,同理生效)。
+        variant.sources.java?.addGeneratedSourceDirectory(generateSubsonicDefaults) { it.outputDir }
+    }
+}
+
 android {
     namespace = "com.mplayer.local"
     compileSdk = 36
