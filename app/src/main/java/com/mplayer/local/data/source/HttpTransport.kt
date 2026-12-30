@@ -17,6 +17,10 @@ import javax.net.ssl.SSLSocketFactory
  * HTTP 抽象(不引第三方网络库):实现方负责建立连接并读回响应体。
  * 非 2xx 不抛,由调用方按 [HttpTransport.Response.code] 判;超时/IO 抛原生异常。
  * 请求体暂不支持:[Request] 尚无 body 字段,落地前仅适用无体请求(GET 等)。
+ *
+ * v0.5.0 起本包仅存本抽象与归一模型([SourceModels]):本接口是 Subsonic 层
+ * ([com.mplayer.local.data.subsonic.SubsonicClient]) 的传输基座,旧多源体系已拆除
+ * (评审裁定:留原位不挪包,免 import 噪声)。
  */
 interface HttpTransport {
 

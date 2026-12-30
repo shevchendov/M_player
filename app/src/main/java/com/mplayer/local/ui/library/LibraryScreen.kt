@@ -54,6 +54,7 @@ import com.mplayer.local.data.scanner.LibraryRepository
 import com.mplayer.local.data.scanner.SongDeleter
 import com.mplayer.local.data.scanner.SongDeleteOutcome
 import com.mplayer.local.data.source.SourceTrack
+import com.mplayer.local.data.subsonic.SubsonicRepository
 import com.mplayer.local.playback.PlaybackUiState
 import com.mplayer.local.playback.currentTrackIndexIn
 import com.mplayer.local.playback.isCurrentTrack
@@ -85,14 +86,6 @@ private fun audioPermissions(): Array<String> =
 
 private fun notificationPermission(): String? =
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) Manifest.permission.POST_NOTIFICATIONS else null
-
-/**
- * M3-2 遗留:公共 Music 目录的 File API 写入(API <= 28 分支,引擎重做后 <29 落盘仍走此路径)
- * 需要 WRITE_EXTERNAL_STORAGE。与 READ 同组:首次授权一次弹窗覆盖,已授权组则静默补授;
- * 结果不门控曲库(下载失败自收敛为 FAILED)。API >= 29 走 MediaStore 插入,无需该权限。
- */
-private fun downloadWritePermission(): String? =
-    if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.Q) Manifest.permission.WRITE_EXTERNAL_STORAGE else null
 
 private fun hasAudioPermissions(context: android.content.Context): Boolean =
     audioPermissions().all {
@@ -132,6 +125,8 @@ fun LibraryScreen(
     playlistsModel: PlaylistsViewModel? = null,
     onOpenSettings: () -> Unit = {},
     onPlaySource: (List<SourceTrack>, Int) -> Unit = { _, _ -> },
+    // 在线曲长按 [+歌单](v0.5.0 修订 3,T6):null(默认)= 不启用,零变化
+    onAddOnlineToPlaylist: ((SourceTrack) -> Unit)? = null,
     playback: PlaybackUiState = PlaybackUiState(),
     // 「+歌单」入口(添加到歌单 2026-12-07):null(默认)= 滑出区仅删除,零变化
     onAddToPlaylist: ((TrackEntity) -> Unit)? = null,
@@ -151,18 +146,27 @@ fun LibraryScreen(
             },
         )
     })
-    // 在线 Tab VM(M3 Round A):manager/download/快照/已下载登记/暂停/断点恢复/删除走 ServiceLocator,播放入队经 onPlaySource
+    // 在线 Tab VM(v0.5.0 Subsonic):搜索/浏览走 ServiceLocator 单例,播放入队经 onPlaySource
+    // 下载注入(2026-12-30 F1):引擎串行队列,原音质直链 maxBitRate=0(S2 用户拍板)
     val onlineModel: OnlineViewModel = viewModel(initializer = {
         val appContext = context.applicationContext
+        val downloader = ServiceLocator.trackDownloader(appContext)
         OnlineViewModel(
-            manager = ServiceLocator.sourceManager(appContext),
+            searchPage = { query, page -> ServiceLocator.subsonicRepository(appContext).search(query, page) },
+            // 全库浏览(内容先行,20 首/页;SubsonicRepository.BROWSE_PAGE_SIZE)
+            browsePage = { page ->
+                val size = SubsonicRepository.BROWSE_PAGE_SIZE
+                ServiceLocator.subsonicRepository(appContext).browseAllSongs(size, page * size)
+            },
             playSource = onPlaySource,
-            download = { track, key -> ServiceLocator.trackDownloader(appContext).download(track, key) },
-            snapshot = { ServiceLocator.trackDownloader(appContext).snapshot() },
-            downloadedKeys = { ServiceLocator.trackDownloader(appContext).downloadedKeys() },
-            restoreInterrupted = { ServiceLocator.trackDownloader(appContext).restoreInterrupted() },
-            pauseDownload = { key -> ServiceLocator.trackDownloader(appContext).pause(key) },
-            deleteDownloaded = { key -> ServiceLocator.trackDownloader(appContext).deleteDownloaded(key) },
+            downloadFn = { track ->
+                val repo = ServiceLocator.subsonicRepository(appContext)
+                downloader.download(track.trackId, track, repo.streamUrlOriginal(track.trackId))
+            },
+            snapshotFn = downloader::snapshot,
+            downloadedKeysFn = downloader::downloadedKeys,
+            cancelDownloadFn = downloader::cancel,
+            deleteDownloadedFn = downloader::deleteDownloaded,
         )
     })
     val state by model.state.collectAsStateWithLifecycle()
@@ -204,11 +208,6 @@ fun LibraryScreen(
         ActivityResultContracts.RequestPermission(),
     ) { }
 
-    // M3-2:下载落公共 Music 目录所需 WRITE(API≤29),独立申请、结果不门控曲库
-    val writeLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission(),
-    ) { }
-
     LaunchedEffect(Unit) {
         // 音频权限门控曲库;通知权限仅提示一次,结果忽略
         if (hasAudioPermissions(context)) {
@@ -219,7 +218,6 @@ fun LibraryScreen(
         if (!hasNotificationPermission(context)) {
             notificationPermission()?.let { notifyLauncher.launch(it) }
         }
-        downloadWritePermission()?.let { writeLauncher.launch(it) }
     }
 
     val c = MplayerTheme.colors
@@ -330,8 +328,12 @@ fun LibraryScreen(
                         PaneMessage("暂无歌单")
                     }
                 } else if (nav.selectedTab == TAB_ONLINE) {
-                    // 「在线」Tab(M3 Task 8):搜索/浏览/播放/下载(顶部 Tab 行保留)
-                    OnlinePane(model = onlineModel, onOpenSettings = onOpenSettings)
+                    // 「在线」Tab(v0.5.0 Subsonic):搜索/点播/长按加歌单(顶部 Tab 行保留)
+                    OnlinePane(
+                        model = onlineModel,
+                        onOpenSettings = onOpenSettings,
+                        onAddToPlaylist = { onAddOnlineToPlaylist?.invoke(it) },
+                    )
                 } else {
                     when (val s = state) {
                         // 权限/错误/加载态必须先于 Ready 渲染(终审 C1:拒绝后不能伪装成空库)

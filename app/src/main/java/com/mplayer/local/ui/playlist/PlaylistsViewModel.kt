@@ -7,9 +7,15 @@ import com.mplayer.local.data.db.PlaylistEntity
 import com.mplayer.local.data.db.PlaylistEntryDao
 import com.mplayer.local.data.db.PlaylistEntryEntity
 import com.mplayer.local.data.db.PlaylistEntryWithTrack
+import com.mplayer.local.data.db.PlaylistOnlineEntryDao
+import com.mplayer.local.data.db.PlaylistOnlineEntryEntity
 import com.mplayer.local.data.db.PlaylistWithCount
 import com.mplayer.local.data.db.TrackEntity
+import com.mplayer.local.data.source.SourceTrack
+import com.mplayer.local.data.subsonic.SubsonicIds
+import com.mplayer.local.playback.PlayEntry
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -17,13 +23,16 @@ import kotlinx.coroutines.launch
 /**
  * 播放列表管理(spec F2):
  * 新建(空,创建重构 2026-12-08 下线「全部加入」)、改名、删除(CASCADE)、增删条目、整表加入队列。
- * enqueueAll 注入:Task 6 接 PlaybackController.enqueueAll 前,UI 侧临时以「从头播放」等价注入。
+ * v0.5.0 修订 3/5:在线曲可入歌单(PlaylistOnlineEntryDao,存 songId+元数据快照),
+ * 详情页本地/在线按 position 归并混排(两表共享全局序空间,追加取 max+1)。
+ * enqueueAll 注入:MainActivity 传 PlaybackController.enqueueEntries(混排通道)。
  */
 class PlaylistsViewModel(
     private val tracksProvider: suspend () -> List<TrackEntity>,
     private val dao: PlaylistDao,
     private val entryDao: PlaylistEntryDao,
-    private val enqueueAll: suspend (List<TrackEntity>) -> Unit = {},
+    private val onlineEntryDao: PlaylistOnlineEntryDao,
+    private val enqueueAll: suspend (List<PlayEntry>) -> Unit = {},
 ) : ViewModel() {
 
     val playlists: Flow<List<PlaylistEntity>> = dao.all()
@@ -36,6 +45,36 @@ class PlaylistsViewModel(
 
     fun entriesWithTracks(playlistId: Long): Flow<List<PlaylistEntryWithTrack>> =
         entryDao.entriesWithTracks(playlistId)
+
+    /**
+     * 详情页混排行流(v0.5.0 修订 3/5):本地+在线两表按 position 归并(全局序空间,
+     * 追加取 max+1,故两表 position 不会交叉乱序;同位平局本地在前,防御性兜底)。
+     * 本地行 track 缺失(曲已删)保留行位由消费侧跳过,防在线行被误挤位。
+     */
+    fun detailRows(playlistId: Long): Flow<List<PlaylistDetailRow>> =
+        combine(
+            entryDao.entriesWithTracks(playlistId),
+            onlineEntryDao.entriesForFlow(playlistId),
+        ) { locals, onlines ->
+            val merged = ArrayList<PlaylistDetailRow>(locals.size + onlines.size)
+            var i = 0
+            var j = 0
+            while (i < locals.size || j < onlines.size) {
+                val takeLocal = when {
+                    j >= onlines.size -> true
+                    i >= locals.size -> false
+                    else -> locals[i].entry.position <= onlines[j].position
+                }
+                if (takeLocal) {
+                    merged += PlaylistDetailRow(locals[i].entry.position, locals[i], null)
+                    i++
+                } else {
+                    merged += PlaylistDetailRow(onlines[j].position, null, onlines[j])
+                    j++
+                }
+            }
+            merged
+        }
 
     /** 新建歌单并把当前曲库全部曲目按序加入;返回新歌单 id。 */
     suspend fun createWithAllTracks(name: String): Long {
@@ -68,11 +107,15 @@ class PlaylistsViewModel(
         viewModelScope.launch { dao.delete(id) } // entries 随外键 CASCADE 删除
     }
 
-    /** 追加单曲到歌单末尾;已存在则 no-op(不移动位置)。 */
+    /** 追加单曲到歌单末尾;已存在则 no-op(不移动位置)。
+     *  position 取本地+在线两表全局 max+1(终审 P1-1:与 addOnlineTrack 对齐,否则本地入口撞在线行位)。 */
     suspend fun addTrack(playlistId: Long, trackId: Long) {
         val existing = entryDao.entriesFor(playlistId)
         if (existing.any { it.trackId == trackId }) return
-        val next = (existing.maxOfOrNull { it.position } ?: -1) + 1
+        val next = maxOf(
+            existing.maxOfOrNull { it.position } ?: -1,
+            onlineEntryDao.entriesFor(playlistId).maxOfOrNull { it.position } ?: -1,
+        ) + 1
         entryDao.insertAll(listOf(PlaylistEntryEntity(playlistId, trackId, next)))
     }
 
@@ -90,6 +133,57 @@ class PlaylistsViewModel(
         viewModelScope.launch {
             val id = createEmpty(name.trim())
             addTrack(id, trackId)
+            onDone()
+        }
+    }
+
+    /** 追加在线曲到歌单末尾(v0.5.0 修订 3);已存在(按 songId)则 no-op(不移动位置)。
+     *  position 取本地+在线两表全局 max+1(修订 5 混排序空间)。 */
+    suspend fun addOnlineTrack(playlistId: Long, track: SourceTrack) {
+        val locals = entryDao.entriesFor(playlistId)
+        val onlines = onlineEntryDao.entriesFor(playlistId)
+        if (onlines.any { it.songId == track.trackId }) return
+        val next = maxOf(
+            locals.maxOfOrNull { it.position } ?: -1,
+            onlines.maxOfOrNull { it.position } ?: -1,
+        ) + 1
+        onlineEntryDao.insertAll(
+            listOf(
+                PlaylistOnlineEntryEntity(
+                    playlistId = playlistId,
+                    songId = track.trackId,
+                    position = next,
+                    title = track.title,
+                    artist = track.artist,
+                    album = track.album,
+                    durationMs = track.durationMs,
+                ),
+            ),
+        )
+    }
+
+    /** UI 用异步包装:追加在线曲,完成后回调(T6 在线页「+歌单」接线;C1:addTrack 是 suspend,UI 不能直调)。 */
+    fun addOnlineTrackAsync(playlistId: Long, track: SourceTrack, onDone: () -> Unit = {}) {
+        viewModelScope.launch {
+            addOnlineTrack(playlistId, track)
+            onDone()
+        }
+    }
+
+    /** UI 用异步包装:新建空歌单并加入在线曲(弹层「+新建并加入」在线版);单协程保时序。 */
+    fun createEmptyAndAddOnlineAsync(name: String, track: SourceTrack, onDone: () -> Unit = {}) {
+        if (name.isBlank()) return
+        viewModelScope.launch {
+            val id = createEmpty(name.trim())
+            addOnlineTrack(id, track)
+            onDone()
+        }
+    }
+
+    /** UI 用异步包装:移出单条在线条目(详情页长按滑出),完成后回调。 */
+    fun removeOnlineEntryAsync(playlistId: Long, songId: String, onDone: () -> Unit = {}) {
+        viewModelScope.launch {
+            onlineEntryDao.delete(playlistId, songId)
             onDone()
         }
     }
@@ -117,7 +211,11 @@ class PlaylistsViewModel(
         val existingIds = entries.map { it.trackId }.toSet()
         val newIds = trackIds.filter { it !in existingIds }
         if (newIds.isNotEmpty()) {
-            val start = (entries.maxOfOrNull { it.position } ?: -1) + 1
+            // 全局序空间起点(终审 P1-1):与 addTrack/addOnlineTrack 同取两表 max+1
+            val start = maxOf(
+                entries.maxOfOrNull { it.position } ?: -1,
+                onlineEntryDao.entriesFor(playlistId).maxOfOrNull { it.position } ?: -1,
+            ) + 1
             entryDao.insertAll(newIds.mapIndexed { i, tid -> PlaylistEntryEntity(playlistId, tid, start + i) })
         }
         return newIds.size to (trackIds.size - newIds.size)
@@ -161,9 +259,35 @@ class PlaylistsViewModel(
         }
     }
 
-    /** 整表加入队列(按 position 序);空歌单 no-op。 */
+    /** 整表加入队列(v0.5.0 混排:本地+在线按 position 归并);空歌单/全无效行 no-op。 */
     suspend fun enqueue(playlistId: Long) {
-        val tracks = entryDao.entriesWithTracks(playlistId).first().mapNotNull { it.track }
-        if (tracks.isNotEmpty()) enqueueAll(tracks)
+        val entries = detailRows(playlistId).first().mapNotNull { it.toPlayEntry() }
+        if (entries.isNotEmpty()) enqueueAll(entries)
     }
+}
+
+/**
+ * 歌单详情混排行(v0.5.0 修订 3/5):local/online 恰一非空;position 为两表共享的全局序。
+ */
+data class PlaylistDetailRow(
+    val position: Int,
+    val local: PlaylistEntryWithTrack?,
+    val online: PlaylistOnlineEntryEntity?,
+)
+
+/** 行 → 入队项;本地行 track 缺失(FK 级联保证不出现,防御)→ null 跳过。 */
+fun PlaylistDetailRow.toPlayEntry(): PlayEntry? = when {
+    local != null -> local.track?.let { PlayEntry.Local(it) }
+    online != null -> PlayEntry.Online(
+        SourceTrack(
+            sourceId = SubsonicIds.SOURCE_ID,
+            trackId = online.songId,
+            title = online.title,
+            artist = online.artist,
+            album = online.album,
+            durationMs = online.durationMs,
+        ),
+    )
+
+    else -> null
 }

@@ -35,4 +35,27 @@ val MIGRATION_1_2 = object : Migration(1, 2) {
     }
 }
 
-val ALL_MIGRATIONS = arrayOf<Migration>(MIGRATION_1_2)
+/**
+ * v2 → v3(v0.5.0 歌单混排,修订 3/5):
+ * 新增 playlist_online_entries 表(在线曲入歌单;本地 playlist_entries 零改动)。
+ * 无数据迁移 —— 旧版在线曲从未可入歌单(加歌入口仅本地 TrackEntity,旧表 FK 也装不进),
+ * 不存在 legacy 在线条目(设计修订 1 的「旧 src: 条目」防御性条款,实证为空集)。
+ */
+val MIGRATION_2_3 = object : Migration(2, 3) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS `playlist_online_entries` (" +
+                "`playlistId` INTEGER NOT NULL, `songId` TEXT NOT NULL, `position` INTEGER NOT NULL, " +
+                "`title` TEXT NOT NULL, `artist` TEXT, `album` TEXT, `durationMs` INTEGER NOT NULL, " +
+                "PRIMARY KEY(`playlistId`, `songId`), " +
+                "FOREIGN KEY(`playlistId`) REFERENCES `playlists`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)",
+        )
+        db.execSQL(
+            "CREATE INDEX IF NOT EXISTS `index_playlist_online_entries_playlistId` " +
+                "ON `playlist_online_entries` (`playlistId`)",
+        )
+    }
+}
+
+/** 全量迁移注册表(ServiceLocator addMigrations 透传);必须置于各 MIGRATION_* 定义之后(顶层 val 初始化序)。 */
+val ALL_MIGRATIONS = arrayOf<Migration>(MIGRATION_1_2, MIGRATION_2_3)

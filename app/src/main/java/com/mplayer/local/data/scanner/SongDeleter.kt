@@ -27,8 +27,7 @@ sealed interface SongDeleteOutcome {
 }
 
 /**
- * 本地歌曲删除器(Round B 长按删除,曲库四个歌曲列表共用;在线已下载行不走这里 ——
- * 那条路径复用 TrackDownloader.deleteDownloaded 登记阶梯)。
+ * 本地歌曲删除器(Round B 长按删除,曲库四个歌曲列表共用)。
  *
  * 版本分支(由调用方按 SDK 派遣,本类各自 try/catch 隔离,异常一律收敛为 [SongDeleteOutcome.Failed]):
  * - **Android 11+**:[deleteWithConfirm] —— `MediaStore.createDeleteRequest` 系统确认窗

@@ -5,556 +5,360 @@ import androidx.lifecycle.viewModelScope
 import com.mplayer.local.data.download.DownloadState
 import com.mplayer.local.data.download.Phase
 import com.mplayer.local.data.download.TrackDownloader
-import com.mplayer.local.data.source.BrowsableSource
-import com.mplayer.local.data.source.SearchableSource
-import com.mplayer.local.data.source.SourceEntry
-import com.mplayer.local.data.source.SourceException
-import com.mplayer.local.data.source.SourceManager
 import com.mplayer.local.data.source.SourceTrack
-import com.mplayer.local.data.source.webdav.WebDavSource
+import com.mplayer.local.data.subsonic.SubsonicDefaults
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.coroutines.CoroutineContext
 
 /**
- * 行尾下载条目的 UI 形态:[percent] = 0..99 展示百分比(总量未知报 0),
- * [paused] = 暂停态(行尾 ▶,点按断点续传;false = 下载中 ⏸)。
+ * 在线行尾下载条目(S1 简化):[DownloadUi.percent] 0-99(bytesTotal 未知守卫 0);
+ * 100% 不经此表达 — 完成即出 [OnlineUiState.downloadedKeys] 的「✓ 已下载」态。
  */
-data class DownloadUi(
-    val percent: Int,
-    val paused: Boolean,
-)
+data class DownloadUi(val percent: Int)
 
 /**
- * 在线 Tab UI 状态(M3 Task 8,Round A 引擎重做):
- * - [browsePath] 非空 = WebDAV 浏览模式当前路径("" = 根目录),null = 搜索模式;
- * - [toast] 单次提示(下载结果等),UI 展示后经 [OnlineViewModel.consumeToast] 置空;
- * - [errorMessage] 中文错误(搜索/浏览失败),UI 一行文本展示;
- * - [downloadItems] 在途下载条目表:key = 进度键(搜索模式 `sourceId:trackId`,
- *   浏览模式 entry.path),值 = 行尾百分比与暂停态;终态(完成/失败)由
- *   [OnlineViewModel.refreshProgress] 消费:移除条目 + toast,从不入库展示;
- * - [downloadedKeys] 已下载登记键集(持久登记表,init 装载 + 完成合并同步):
- *   行尾「✓ 已下载」与防重复下载守卫用;
+ * 在线 Tab UI 状态(v0.5.0 Subsonic):
+ * - [browsing] 列表模式:true=全库浏览(首屏自动加载,修订 2026-12-30 内容先行)/false=搜索结果;
+ * - [results] 当前累积结果(两模式共用列表);[canLoadMore] 末页判定(空页 = 尽头);
+ * - [errorMessage] 中文错误(加载失败/搜索失败/未配置),UI 一行文本展示;
+ * - [downloadItems] 在途下载条目(key = songId → 百分比,行尾多态按钮);
+ * - [downloadedKeys] 已下载登记键(行尾「✓」+防重复守卫);
+ * - [toast] 单次提示(下载完成/失败/删除结果),UI 消费后 [OnlineViewModel.consumeToast] 清空。
  */
 data class OnlineUiState(
-    val sourceIds: List<String> = emptyList(),
-    val sourceNames: List<String> = emptyList(),
-    val selectedSourceId: String = "",
     val query: String = "",
     val searching: Boolean = false,
+    val browsing: Boolean = true,
     val results: List<SourceTrack> = emptyList(),
     val canLoadMore: Boolean = false,
-    val browsePath: String? = null,
-    val entries: List<SourceEntry> = emptyList(),
     val errorMessage: String? = null,
-    val toast: String? = null,
     val downloadItems: Map<String, DownloadUi> = emptyMap(),
     val downloadedKeys: Set<String> = emptySet(),
+    val toast: String? = null,
 )
 
 /**
- * 在线 Tab VM(M3 Task 8,Round A 引擎重做):
- * - 三源选择:仅浏览源(WebDAV)→ 浏览模式(browsePath="" 根目录,自动 browse);
- *   可搜索源(Jamendo/自定义)→ 搜索模式(清结果);
- * - 搜索 page 0 起步,[loadMore] page+1 **追加**;失败 errorMessage 中文
- *   (SourceException.message 透传 / 兜底「搜索失败,请检查网络」),未配置源不触网;
- * - 浏览:[openEntry] 目录下钻 / 文件播放;[browseUp] 栈回退,根再退回浏览初始态;
- * - 播放:[playAt] 整页结果入队从 index 起播;浏览文件**只播点击的那一个**
- *   (单曲入队替换:M3 v1 简化,不做整目录批量入队 —— YAGNI,需要时再扩展);
- * - 下载:[downloadAt] 经 Dispatchers.IO 调注入的 download(App 内下载器 resolve 为阻塞 IO),
- *   结果以 [OnlineUiState.toast] 单次提示;STARTED 时以进度键登记 [OnlineUiState.downloadItems]
- *   → 0%,[refreshProgress] 每秒轮询下载器快照刷新百分比与暂停态,终态消费为
- *   「下载完成/下载失败」toast;行尾多态(⬇ → 百分比+⏸ → ▶ 暂停 → ✓),已下载键经
- *   [downloadAt] 守卫防重复下载;失败键回 ⬇ 后再点 = 断点续传(下载器行为,VM 无感);
- * - 暂停/续传:[pauseTap] 直按即暂停(只提交意图,行尾翻转由轮询合并);
- *   [resumeTap] 仅对暂停行生效,曲目解析同 [downloadAt];
- * - 删除(Round B 长按删除):长按已下载行 → UI 行内滑出「删除」按钮 → 点按进
- *   [deleteDownloadedRow] 单击执行(旧「双击确认武装」已随本轮退役);展开/收起是
- *   纯组合状态(pane 级 revealedKey),不进 VM。
- *
- * 依赖全部以 lambda/对象注入:UI 线程只读写状态,网络在 IO 协程。
+ * 在线 Tab VM(v0.5.0 Subsonic,零设置 §八):
+ * - 唯一音源 = 构建期内置 Subsonic 服务器(账密不进 UI,无源选择/无配置页);
+ * - **内容先行**:configured 时 init 自动拉全库第一页(browsePage 注入,20 首/页),
+ *   列表直出可点播;搜索框保留,清空自动回全库(产品拍板 2026-12-30,三轮评审通过);
+ * - 分页:[loadMore] 按模式取下一页**追加**(browse/search 单游标共用,模式切换归零);
+ *   失败 errorMessage 中文分类(服务器不可达/账号过期),未配置不触网;
+ * - 播放:[playAt] 当前列表整页入队从 index 起播(onPlaySource 通道);
+ * - 下载(2026-12-30,参考旧版):[downloadAt] 发起原音质下载(引擎串行队列),
+ *   进度 ticker 每 500ms 从引擎快照合流(downloadItems/downloadedKeys/toast);
+ *   下载中点按钮 = 取消(S1);已下载行长按删除;
+ * - 依赖全部以 lambda 注入:UI 线程只读写状态,网络在 IO 协程(transport 阻塞 I/O)。
  */
 class OnlineViewModel(
-    private val manager: SourceManager,
+    /** 库内搜索注入点(页从 0 起);生产 = SubsonicRepository.search。 */
+    private val searchPage: suspend (query: String, page: Int) -> List<SourceTrack>,
+    /** 全库浏览注入点(页从 0 起,每页 20);生产 = SubsonicRepository.browseAllSongs。 */
+    private val browsePage: suspend (page: Int) -> List<SourceTrack>,
     private val playSource: (List<SourceTrack>, Int) -> Unit,
-    private val download: suspend (SourceTrack, String?) -> TrackDownloader.Result,
-    /** 下载器快照注入点(每秒轮询):默认空表(历史调用方/测试零接入时零开销)。 */
-    private val snapshot: () -> Map<String, DownloadState> = { emptyMap() },
-    /** 已下载登记键注入点:默认空集(零接入时行尾恒 ⬇)。 */
-    private val downloadedKeys: () -> Set<String> = { emptySet() },
-    /** 断点恢复注入点(进程死亡中断的下载恢复为暂停态):默认空操作。 */
-    private val restoreInterrupted: () -> Unit = {},
-    /** 暂停下载注入点(按进度键,只提交意图):默认空操作。 */
-    private val pauseDownload: (String) -> Unit = {},
-    /** 删除已下载注入点(按进度键,返回是否成功):默认恒失败(✓ 保留)。 */
-    private val deleteDownloaded: (String) -> Boolean = { false },
+    /** 配置态注入(测试决定论:单测显式传,不依赖构建期真值);生产默认读生成常量。 */
+    private val isConfigured: Boolean = SubsonicDefaults.isConfigured,
+    /** 下载发起注入点(IO 调用);生产 = ServiceLocator.trackDownloader.download。 */
+    private val downloadFn: suspend (SourceTrack) -> TrackDownloader.Result = { TrackDownloader.Result.FAILED },
+    /** 引擎快照拉取(纯内存);生产 = trackDownloader.snapshot。 */
+    private val snapshotFn: () -> Map<String, DownloadState> = { emptyMap() },
+    /** 已下载键装载(登记表 IO 读取,init 一次);生产 = trackDownloader.downloadedKeys。 */
+    private val downloadedKeysFn: () -> Set<String> = { emptySet() },
+    /** 取消在途下载;生产 = trackDownloader.cancel。 */
+    private val cancelDownloadFn: (String) -> Unit = {},
+    /** 删除已下载(IO);生产 = trackDownloader.deleteDownloaded。 */
+    private val deleteDownloadedFn: (String) -> Boolean = { false },
+    /**
+     * 进度 ticker 运行线程(生产 = Main.immediate,与 downloadAt 同线程零并发);
+     * 单测注入 Dispatchers.Default 真时钟 —— 测试调度器的 delay 是虚拟时间永不自走,
+     * 真线程轮询配 awaitFlag 轮询断言,范式与既有 IO 侧用例一致。
+     */
+    private val tickerContext: CoroutineContext = Dispatchers.Main.immediate,
 ) : ViewModel() {
 
-    private val _state = MutableStateFlow(initialState(manager))
+    private val _state = MutableStateFlow(OnlineUiState())
     val state: StateFlow<OnlineUiState> = _state.asStateFlow()
 
-    /** 下一个要取的搜索页码(成功后 = 当前页 + 1;失败不变,重试同页)。 */
-    private var nextSearchPage = 0
+    /** 服务器是否已内置配置(未配置 = 空态引导,不触网)。 */
+    val configured: Boolean
+        get() = isConfigured
 
-    /** 浏览栈:openEntry 下钻前压入当前路径,browseUp 弹出。 */
-    private val browseStack = ArrayDeque<String>()
-
-    private var fetchJob: Job? = null
-    private var browseJob: Job? = null
+    /** 下一页游标(browse/search 两模式共用,模式切换时归零;成功后推进,失败不变重试同页)。 */
+    private var nextPage = 0
 
     init {
-        // 已下载登记装载:先恢复断点(进程死亡中断的下载登记为暂停态,行尾显示 ▶),再读登记表;
-        // 登记表是纯增强 —— 任何异常静默吞掉,行尾退回「未下载」态,绝不影响在线页可用性
+        // 内容先行:进 Tab 即见全库(Tab 切换不重建 VM,列表驻留 state 零重拉)
+        if (configured) browse()
+        // 已下载登记装载(登记表为 JSON 文件读,IO;失败 fail-soft = 空集可重下)
         viewModelScope.launch {
-            try {
-                withContext(Dispatchers.IO) {
-                    restoreInterrupted()
-                    val keys = downloadedKeys()
-                    _state.update { it.copy(downloadedKeys = keys) }
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                // 静默:登记读不到就不显示 ✓,功能(下载/播放)不受影响
-            }
+            val keys = withContext(Dispatchers.IO) { downloadedKeysFn() }
+            _state.update { it.copy(downloadedKeys = keys) }
         }
     }
-
-    /** 选中源是否允许下载(UI ⬇ 显隐用;状态类字段保持精简,派生值走只读属性)。 */
-    val selectedCanDownload: Boolean
-        get() = manager.byId(_state.value.selectedSourceId)?.canDownload ?: false
-
-    /**
-     * 选中源是否已配置(空态「未配置音源 [去设置]」用;与 [selectedCanDownload] 同款派生只读属性)。
-     * 实时求值:设置页 [保存] 后返回在线 Tab,无需重选源即为最新值。
-     * 重组正确性:该面板在进入 Tab 时必然重组,且 selectedSourceId 在 state 内
-     * (切源写 state → 触发重组 → getter 重算),读取时机与展示一致,无陈旧快照。
-     */
-    val configured: Boolean
-        get() = manager.byId(_state.value.selectedSourceId)?.isConfigured ?: false
-
-    // ---------- 源选择 ----------
-
-    /**
-     * 切换音源并按源形态定模式:仅浏览源 → 浏览模式(根目录,自动 browse,未配置不触网);
-     * 可搜索源 → 搜索模式(清结果)。重复点击当前源 = 重置该源模式(等效刷新)。
-     */
-    fun selectSource(id: String) {
-        val source = manager.byId(id) ?: return
-        // 模式切换状态清干净:在途请求取消,结果/条目/错误/翻页一律重置
-        fetchJob?.cancel()
-        browseJob?.cancel()
-        browseStack.clear()
-        nextSearchPage = 0
-        // 评审修复(建议 6):状态写入统一 _state.update(CAS),防与 IO 线程写入丢更新
-        _state.update {
-            it.copy(
-                selectedSourceId = id,
-                searching = false,
-                results = emptyList(),
-                canLoadMore = false,
-                entries = emptyList(),
-                errorMessage = null,
-            )
-        }
-        when {
-            source is BrowsableSource && source !is SearchableSource -> {
-                _state.update { st -> st.copy(browsePath = "") }
-                if (source.isConfigured) browse("")
-            }
-
-            else -> _state.update { st -> st.copy(browsePath = null) } // 搜索模式(清结果)
-        }
-    }
-
-    // ---------- 搜索 ----------
 
     fun setQuery(q: String) {
-        _state.update { st -> st.copy(query = q) }
+        _state.update { it.copy(query = q) }
+        // 清空搜索 → 自动回全库(产品拍板;searching 中不切换,fetch 完成后自愈)
+        if (q.isBlank() && !_state.value.browsing) browse()
     }
 
-    /** 发起搜索(page 0):浏览模式/搜索中/空关键词 no-op;未配置源给中文提示不触网。 */
+    /** 全库浏览(page 0):搜索中 no-op;已在浏览且有数据时幂等跳过(防重复触发)。 */
+    fun browse() {
+        val s = _state.value
+        if (s.searching) return
+        if (s.browsing && s.results.isNotEmpty()) return
+        nextPage = 0
+        _state.update { it.copy(searching = true, browsing = true, errorMessage = null) }
+        fetch(append = false)
+    }
+
+    /** 发起搜索(page 0):搜索中/空关键词 no-op;未配置给中文提示不触网。 */
     fun search() {
         val s = _state.value
-        if (s.searching || s.browsePath != null) return
-        val source = manager.byId(s.selectedSourceId) as? SearchableSource ?: return
-        if (!source.isConfigured) {
-            _state.update { st -> st.copy(errorMessage = MSG_NOT_CONFIGURED) }
+        if (s.searching) return
+        if (!configured) {
+            _state.update { it.copy(errorMessage = MSG_NOT_CONFIGURED) }
             return
         }
         val query = s.query.trim()
         if (query.isEmpty()) return
+        nextPage = 0
         _state.update {
-            st -> st.copy(searching = true, errorMessage = null, results = emptyList(), canLoadMore = false)
+            it.copy(searching = true, browsing = false, errorMessage = null, results = emptyList(), canLoadMore = false)
         }
-        fetchPage(query, page = 0, append = false)
+        fetch(append = false)
     }
 
-    /** 加载下一页并**追加**到结果尾部;无可加载页/搜索中/浏览模式 no-op。 */
+    /** 加载下一页并**追加**到结果尾部(按 browsing 模式取数);无可加载页/搜索中 no-op。 */
     fun loadMore() {
         val s = _state.value
-        if (s.searching || !s.canLoadMore || s.browsePath != null) return
-        val query = s.query.trim()
-        if (query.isEmpty()) return
-        _state.value = s.copy(searching = true, errorMessage = null)
-        fetchPage(query, page = nextSearchPage, append = true)
+        if (s.searching || !s.canLoadMore) return
+        _state.update { it.copy(searching = true, errorMessage = null) }
+        fetch(append = true)
     }
 
-    private fun fetchPage(query: String, page: Int, append: Boolean) {
-        val source = manager.byId(_state.value.selectedSourceId) as? SearchableSource
-        if (source == null) {
-            _state.update { st -> st.copy(searching = false) }
-            return
-        }
-        fetchJob = viewModelScope.launch {
+    private fun fetch(append: Boolean) {
+        val page = nextPage
+        val browsing = _state.value.browsing
+        val query = _state.value.query.trim()
+        viewModelScope.launch {
             val tracks = try {
                 // transport 为阻塞 I/O(HttpURLConnection),必须切 IO,避免主线程网络异常
-                withContext(Dispatchers.IO) { source.search(query, page) }
+                withContext(Dispatchers.IO) {
+                    if (browsing) browsePage(page) else searchPage(query, page)
+                }
             } catch (e: CancellationException) {
                 throw e
-            } catch (e: SourceException) {
-                _state.update { st ->
-                    st.copy(searching = false, errorMessage = e.message ?: MSG_SEARCH_FAILED)
-                }
-                return@launch
             } catch (e: Exception) {
-                _state.update { st ->
-                    st.copy(searching = false, errorMessage = MSG_SEARCH_FAILED)
+                // 错误分类(设计评审定版+终审 P2-3):HTTP 层 401 与协议层错误码 40(SubsonicClient
+                // 译文「用户名或密码错误」,token 派生体系下服务器改密即触发)都归账号配置过期;
+                // 其余(DNS/超时/CF 502/解析异常)= 服务器暂不可用。文案须可行动(修订 1)
+                val msg = if (e.message?.let { it.contains("HTTP 401") || it.contains("用户名或密码错误") } == true) {
+                    MSG_AUTH_EXPIRED
+                } else {
+                    MSG_SERVER_UNAVAILABLE
                 }
+                _state.update { it.copy(searching = false, errorMessage = msg) }
                 return@launch
             }
-            nextSearchPage = page + 1
-            // 评审修复(建议 6):results 追加在 CAS 内取 st.results,防与 IO 侧 update 并发丢条目
-            _state.update { st ->
-                st.copy(
+            nextPage = page + 1
+            // 评审范式沿用:追加在 CAS 内取 st.results,防与 IO 侧 update 并发丢条目
+            _state.update {
+                it.copy(
                     searching = false,
                     errorMessage = null,
-                    results = if (append) st.results + tracks else tracks,
+                    results = if (append) it.results + tracks else tracks,
                     canLoadMore = tracks.isNotEmpty(),
                 )
             }
+            // 自愈:搜索完成时 query 已被清空(搜索中删字)→ 自动回全库,不留悬空搜索结果
+            if (!browsing && _state.value.query.isBlank()) browse()
         }
     }
 
-    // ---------- 播放 / 下载 ----------
-
-    /** 播放搜索结果第 index 项:整页结果入队,从 index 起播(越界 no-op)。 */
+    /** 播放当前列表(全库/搜索结果)第 index 项:整页入队,从 index 起播(越界 no-op)。 */
     fun playAt(index: Int) {
         val results = _state.value.results
         if (index !in results.indices) return
         playSource(results, index)
     }
 
+    // ---------- 下载(2026-12-30,参考旧版 + S1 简化) ----------
+
+    /** 在途下载曲目(键 = songId;CHM:ticker 注入线程与 UI 线程两侧访问,生产同线程无争用)。 */
+    private val inflightTracks = ConcurrentHashMap<String, SourceTrack>()
+
+    /** ticker 存活标志与退出闸:**只在 [tickerLock] 内读写**(消 launch/exit 竞态窗口)。 */
+    private var tickerRunning = false
+
+    private val tickerLock = Any()
+
     /**
-     * 下载第 index 项:搜索模式取 results;浏览模式取该文件条目(WebDAV buildFileUrl 直链)。
-     * 在 Dispatchers.IO 执行(下载器 resolve 为阻塞 IO),结果以单次 toast 提示。
-     *
-     * 进度键:搜索模式 = [downloadKeyOf](sourceId:trackId);浏览模式 = entry.path ——
-     * 浏览模式仅 WebDAV,同一源内 path 唯一对应一个文件,直接作键即可对账与去重。
-     * 守卫:键已下载(✓)或在途(条目在表)→ no-op,不重复入队浪费空间(✓ 本就不可点,双保险)。
-     * 失败/暂停键回 ⬇ 后此处即入口:下载器见断点在 → 自动从断点续传,VM 无需区分。
+     * 发起下载第 index 项(S2 原音质):守卫三级(未配置/已下载/在途)后交引擎串行队列;
+     * STARTED → 行尾进入百分比态,ticker 每 500ms 合流引擎快照。失败 toast 单次提示。
      */
     fun downloadAt(index: Int) {
-        val track = resolveTrackAt(index) ?: return
-        val key = resolveKeyAt(index, track) ?: return
-        if (key in _state.value.downloadedKeys || _state.value.downloadItems.containsKey(key)) return
-        viewModelScope.launch(Dispatchers.IO) {
-            val result = try {
-                download(track, key)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                // 下载器已收敛异常,这里兜底意外抛出,UI 永远拿到一行 toast
-                TrackDownloader.Result.FAILED
-            }
-            // 原子合并(进度合并不用 .value 读改写,防与轮询合并并发丢更新):
-            // STARTED 登记 key → 0%(下载中);NOT_ALLOWED/FAILED 不登记(无条目,仅 toast)
-            _state.update { st ->
-                st.copy(
-                    toast = when (result) {
-                        TrackDownloader.Result.STARTED -> TOAST_STARTED
-                        TrackDownloader.Result.NOT_ALLOWED -> TOAST_NOT_ALLOWED
-                        TrackDownloader.Result.FAILED -> TOAST_FAILED
-                    },
-                    downloadItems = if (result == TrackDownloader.Result.STARTED) {
-                        st.downloadItems + (key to DownloadUi(percent = 0, paused = false))
-                    } else {
-                        st.downloadItems
-                    },
-                )
-            }
-        }
-    }
-
-    /**
-     * 行尾「百分比 + ⏸(下载中)」点击 —— 暂停下载,**直按即暂停**(引擎支持,无双击确认):
-     * - 守卫:键不在 [OnlineUiState.downloadItems](不在下载中)或已暂停(行尾是 ▶)→ no-op;
-     * - 动作:调注入的 pauseDownload 提交意图,行尾状态翻转由轮询合并完成 ——
-     *   下载器是唯一状态写者,本方法不直写状态。
-     */
-    fun pauseTap(key: String) {
-        val item = _state.value.downloadItems[key] ?: return // 不在下载中:no-op
-        if (item.paused) return // 已暂停(行尾是 ▶):暂停语义 no-op
-        pauseDownload(key)
-    }
-
-    /**
-     * 行尾「▶ + 冻结百分比(暂停)」点击 —— 断点续传:曲目解析同 [downloadAt](搜索模式取
-     * results、浏览模式取文件条目),守卫:该键在 [OnlineUiState.downloadItems] 中必须处于
-     * 暂停态 → 经 IO 调注入的 download(下载器从断点续传,直链重新解析取新 URL 亦可)。
-     * NOT_ALLOWED/FAILED 沿用既有 toast;行尾翻转由轮询合并完成(本方法不直写状态)。
-     */
-    fun resumeTap(index: Int) {
-        val track = resolveTrackAt(index) ?: return
-        val key = resolveKeyAt(index, track) ?: return
-        if (_state.value.downloadItems[key]?.paused != true) return // 守卫:仅暂停行可恢复
-        viewModelScope.launch(Dispatchers.IO) {
-            val result = try {
-                download(track, key)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                TrackDownloader.Result.FAILED
-            }
-            _state.update { st ->
-                st.copy(
-                    toast = when (result) {
-                        TrackDownloader.Result.STARTED -> TOAST_STARTED
-                        TrackDownloader.Result.NOT_ALLOWED -> TOAST_NOT_ALLOWED
-                        TrackDownloader.Result.FAILED -> TOAST_FAILED
-                    },
-                )
-            }
-        }
-    }
-
-    /** index → 曲目(搜索模式取 results;浏览模式取文件条目转 WebDAV 直链曲),越界/非法 null。 */
-    private fun resolveTrackAt(index: Int): SourceTrack? {
-        val s = _state.value
-        val entry = s.entries.getOrNull(index)
-        return when {
-            s.browsePath != null -> entryToTrack(entry) ?: return null
-            else -> s.results.getOrNull(index)
-        }
-    }
-
-    /** index → 进度键(搜索模式 `sourceId:trackId`;浏览模式 entry.path)。 */
-    private fun resolveKeyAt(index: Int, track: SourceTrack): String? {
-        val s = _state.value
-        return if (s.browsePath != null) s.entries.getOrNull(index)?.path else downloadKeyOf(track)
-    }
-
-    /**
-     * 长按行滑出的「删除」按钮点按(Round B)—— 删除已下载文件,单击执行(旧双击确认退役):
-     * - 守卫:键不在 [OnlineUiState.downloadedKeys] = 行未下载 → no-op;
-     * - IO 执行注入的 deleteDownloaded(登记三级阶梯)—— 成功 → 撤 ✓ + toast「已删除」;
-     *   失败/抛异常 → toast「删除失败」且 **✓ 保留**(登记与文件现状一致,可再删或走
-     *   系统文件管理器)。展开态收起由 UI 侧处理(纯组合状态,VM 不管)。
-     */
-    fun deleteDownloadedRow(key: String) {
-        if (key !in _state.value.downloadedKeys) return // 行未下载:no-op
-        viewModelScope.launch(Dispatchers.IO) {
-            val deleted = try {
-                deleteDownloaded(key)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                false
-            }
-            _state.update { st ->
-                st.copy(
-                    downloadedKeys = if (deleted) st.downloadedKeys - key else st.downloadedKeys,
-                    toast = if (deleted) TOAST_DELETED else TOAST_DELETE_FAILED,
-                )
-            }
-        }
-    }
-
-    /**
-     * 轮询下载器快照并合并进 [OnlineUiState.downloadItems](在线页 ticker 每秒调用)。
-     *
-     * 时序契约:UI ticker 顺序 await 本方法(每次完成才发起下一次),不存在重入,
-     * 无需重入守卫;**不要从多处调用**本方法。
-     *
-     * 合并规则(终态一次性消费,消费即移除条目,从不入库展示):
-     * - QUEUED/DOWNLOADING → 刷新百分比(总量未知报 0)、paused = false;
-     *   PAUSED → 百分比冻结 + paused = true(行尾 ▶);
-     * - COMPLETED → 移除条目 + toast「下载完成」+ 该键并入 [OnlineUiState.downloadedKeys]
-     *   (登记表已由下载器在完成时同步记录);FAILED → 移除条目 + toast「下载失败」
-     *   (断点保留:行尾回 ⬇,再点 ⬇ 即断点续传);
-     * - **快照独有键播种**:快照里有、条目表里没有的键(典型形态 = 进程死亡后 restart,
-     *   restoreInterrupted 把中断下载恢复成 PAUSED 进了快照,但 downloadItems 只会经
-     *   downloadAt/STARTED 或本合并增长,永远装不下它们)→ 播种非终态进条目表,行尾才
-     *   能按约显示 ▶/百分比,而不是永远 ⬇(终态仍走一次性消费语义,不播种);
-     * - 快照缺失的键(时序窗口)保留现值防闪烁;快照与现表全空 → 直接返回,不触发状态写入。
-     *
-     * 线程:下载器快照遍历在 IO(VM 已包 Dispatchers.IO);无变化合并无需手写变更检测:
-     * StateFlow 对相等的 data class 值自动去重,不触发多余重组。
-     */
-    suspend fun refreshProgress() {
-        val snap = withContext(Dispatchers.IO) { snapshot() }
-        if (snap.isEmpty() && _state.value.downloadItems.isEmpty()) return
-        _state.update { s ->
-            var failed = false
-            var done = false
-            val completed = mutableSetOf<String>() // 本拍走完的键,同步并入已下载登记
-            val merged = LinkedHashMap<String, DownloadUi>(s.downloadItems.size)
-            for ((key, old) in s.downloadItems) {
-                when (val fresh = snap[key]) {
-                    null -> merged[key] = old // 快照缺失:保留现值(时序窗口)
-
-                    else -> when (fresh.phase) {
-                        Phase.COMPLETED -> {
-                            done = true
-                            completed += key
-                        }
-
-                        Phase.FAILED -> failed = true
-
-                        Phase.PAUSED -> merged[key] = DownloadUi(percentOf(fresh), paused = true)
-
-                        Phase.QUEUED, Phase.DOWNLOADING ->
-                            merged[key] = DownloadUi(percentOf(fresh), paused = false)
-                    }
-                }
-            }
-            // 快照独有键播种(进程死亡重启的恢复形态):快照里有、条目表没有 → 播种非终态,
-            // 行尾按引擎真相显示 ▶/百分比(终态不播种:终态只属于已在表中的条目的一次性消费)
-            for ((key, fresh) in snap) {
-                if (key in merged) continue
-                when (fresh.phase) {
-                    Phase.PAUSED -> merged[key] = DownloadUi(percentOf(fresh), paused = true)
-
-                    Phase.QUEUED, Phase.DOWNLOADING ->
-                        merged[key] = DownloadUi(percentOf(fresh), paused = false)
-
-                    else -> {} // COMPLETED/FAILED:终态一次性消费只对表内条目生效,不播种
-                }
-            }
-            // 同一拍多任务终态:失败优先提示;无终态则保留在展示中的 toast 不打断
-            val toast = when {
-                failed -> TOAST_FAILED
-                done -> TOAST_DONE
-                else -> s.toast
-            }
-            s.copy(
-                downloadItems = merged,
-                toast = toast,
-                downloadedKeys = s.downloadedKeys + completed,
-            )
-        }
-    }
-
-    /** 百分比:总量未知(≤0)报 0;否则字节比 clamp 0..99(Long 运算防溢出)。 */
-    private fun percentOf(state: DownloadState): Int =
-        if (state.bytesTotal <= 0) {
-            0
-        } else {
-            ((state.bytesSoFar * 100) / state.bytesTotal).coerceIn(0L, 99L).toInt()
-        }
-
-    /** UI 展示完单次提示后调用,清空 toast(原子 CAS 更新:普通读改写会被 IO 侧 update 并发回滚,丢进度合并)。 */
-    fun consumeToast() {
-        if (_state.value.toast != null) {
-            _state.update { it.copy(toast = null) }
-        }
-    }
-
-    // ---------- WebDAV 浏览 ----------
-
-    /** 目录下钻:当前路径压栈,path = entry.path,自动 browse;文件 → 单曲播放。 */
-    fun openEntry(entry: SourceEntry) {
-        val current = _state.value.browsePath ?: return // 搜索模式无浏览语义
-        if (entry.isDirectory) {
-            browseStack.addLast(current)
-            _state.update { st -> st.copy(browsePath = entry.path, errorMessage = null) }
-            browse(entry.path)
-        } else {
-            val track = entryToTrack(entry) ?: return
-            // 单曲入队替换(M3 v1 简化:列表=[该单曲],从 0 起播;不做整目录批量入队)
-            playSource(listOf(track), 0)
-        }
-    }
-
-    /** 上级:栈回退;根再退回浏览初始态(条目清空不再发请求);搜索模式 no-op。 */
-    fun browseUp() {
-        if (_state.value.browsePath == null) return
-        val parent = browseStack.removeLastOrNull()
-        if (parent == null) {
-            _state.update { st -> st.copy(entries = emptyList(), errorMessage = null) }
+        val track = _state.value.results.getOrNull(index) ?: return
+        if (!configured) {
+            _state.update { it.copy(errorMessage = MSG_NOT_CONFIGURED) }
             return
         }
-        _state.update { st -> st.copy(browsePath = parent, errorMessage = null) }
-        browse(parent)
-    }
-
-    private fun browse(path: String) {
-        val source = manager.byId(_state.value.selectedSourceId) as? BrowsableSource ?: return
-        browseJob?.cancel()
-        browseJob = viewModelScope.launch {
-            val entries = try {
-                withContext(Dispatchers.IO) { source.browse(path) }
+        val key = track.trackId
+        if (key in _state.value.downloadedKeys || key in _state.value.downloadItems) return
+        viewModelScope.launch {
+            val result = try {
+                // 引擎 download 是阻塞 HTTP 前置(URL 解析/连接),必须切 IO
+                withContext(Dispatchers.IO) { downloadFn(track) }
             } catch (e: CancellationException) {
                 throw e
-            } catch (e: SourceException) {
-                _state.update { st ->
-                    st.copy(entries = emptyList(), errorMessage = e.message ?: MSG_BROWSE_FAILED)
-                }
-                return@launch
             } catch (e: Exception) {
-                _state.update { st ->
-                    st.copy(entries = emptyList(), errorMessage = MSG_BROWSE_FAILED)
-                }
+                _state.update { it.copy(toast = "下载失败:${track.title}") }
                 return@launch
             }
-            _state.update { st -> st.copy(entries = entries, errorMessage = null) }
+            when (result) {
+                TrackDownloader.Result.STARTED -> {
+                    // 锁内先登记曲目再亮条目:state 是 merge 的遍历源(volatile 写),
+                    // 保证 merge 看到 key 时 inflightTracks 必已就位(JMM happens-before)
+                    synchronized(tickerLock) {
+                        inflightTracks[key] = track
+                        _state.update { it.copy(downloadItems = it.downloadItems + (key to DownloadUi(percent = 0))) }
+                    }
+                    ensureTicker()
+                }
+                TrackDownloader.Result.FAILED ->
+                    _state.update { it.copy(toast = "下载失败:${track.title}") }
+            }
         }
     }
 
-    /** 浏览文件条目 → 可播曲目:trackId = buildFileUrl 产物(可 GET 直链,播放/下载共用)。 */
-    private fun entryToTrack(entry: SourceEntry?): SourceTrack? {
-        if (entry == null || entry.isDirectory) return null
-        // 浏览模式仅 WebDAV(浏览源),直链构造为 WebDavSource 专有能力
-        val webdav = manager.byId(_state.value.selectedSourceId) as? WebDavSource ?: return null
-        return SourceTrack(
-            sourceId = webdav.id,
-            trackId = webdav.buildFileUrl(entry.path),
-            title = entry.name,
-        )
+    /** 取消在途下载(S1:下载中点按钮 = 取消):置引擎意图标志,收敛由 ticker 静默移除。 */
+    fun cancelDownloadAt(index: Int) {
+        val track = _state.value.results.getOrNull(index) ?: return
+        if (track.trackId in _state.value.downloadItems) cancelDownloadFn(track.trackId)
     }
 
-    private companion object {
-        const val MSG_NOT_CONFIGURED = "未配置音源,请先到设置填写"
-        const val MSG_SEARCH_FAILED = "搜索失败,请检查网络"
-        const val MSG_BROWSE_FAILED = "连接失败,请检查网络"
-        const val TOAST_STARTED = "下载已开始"
-        const val TOAST_NOT_ALLOWED = "该曲目不支持下载"
-        const val TOAST_FAILED = "下载失败"
-        const val TOAST_DONE = "下载完成"
-        const val TOAST_DELETED = "已删除"
-        const val TOAST_DELETE_FAILED = "删除失败"
+    /** 删除已下载文件(长按已下载行滑出「删除」):成功行尾回 ⬇,失败诚实提示不静默。 */
+    fun deleteDownloadedRow(index: Int) {
+        val track = _state.value.results.getOrNull(index) ?: return
+        val key = track.trackId
+        if (key !in _state.value.downloadedKeys) return
+        viewModelScope.launch {
+            val ok = withContext(Dispatchers.IO) { deleteDownloadedFn(key) }
+            _state.update {
+                it.copy(
+                    downloadedKeys = if (ok) it.downloadedKeys - key else it.downloadedKeys,
+                    toast = if (ok) "已删除下载文件" else "删除失败,请到系统文件管理器处理",
+                )
+            }
+        }
+    }
 
-        fun initialState(manager: SourceManager): OnlineUiState {
-            val sources = manager.all
-            val first = sources.firstOrNull()
-            return OnlineUiState(
-                sourceIds = sources.map { it.id },
-                sourceNames = sources.map { it.displayName },
-                selectedSourceId = first?.id ?: "",
+    /** UI 消费 toast 后清空(单次提示契约,同 P 系列范式)。 */
+    fun consumeToast() {
+        _state.update { it.copy(toast = null) }
+    }
+
+    /**
+     * 进度 ticker:有在途下载才转;列表清空自停,零常驻轮询开销。
+     * 退出闸加锁:downloadAt「锁内加条目 → ensureTicker」与 ticker「锁内判空退位」
+     * 互斥 —— 要么 ticker 仍在跑(下一轮必见新条目),要么已退位(ensureTicker 拉起新的),
+     * 不存在「看到存活却已过判空点」的孤儿条目窗口。
+     */
+    private fun ensureTicker() {
+        synchronized(tickerLock) {
+            if (tickerRunning) return
+            tickerRunning = true
+        }
+        viewModelScope.launch(tickerContext) {
+            while (true) {
+                delay(DOWNLOAD_TICK_MS)
+                mergeDownloadSnapshot()
+                var exit = false
+                synchronized(tickerLock) {
+                    if (_state.value.downloadItems.isEmpty() && tickerRunning) {
+                        tickerRunning = false
+                        exit = true
+                    }
+                }
+                if (exit) break
+            }
+        }
+    }
+
+    /**
+     * 快照合流(引擎快照恰好回报终态一次):COMPLETED → 出「✓ 已下载」+ toast;
+     * FAILED → 回退 ⬇ + toast;键消失 = 已取消 → 静默移除;其余按字节进度刷新百分比。
+     * 遍历源 = downloadItems(state 原子读):downloadAt 先登记曲目后亮条目,
+     * merge 看到新键时快照与曲目必已就位,无「陈旧读误删新条目」竞态。
+     */
+    private fun mergeDownloadSnapshot() {
+        val st = _state.value
+        if (st.downloadItems.isEmpty()) return
+        val snap = snapshotFn()
+        val finishedSuccess = mutableListOf<Pair<String, SourceTrack>>()
+        val finishedFailed = mutableListOf<Pair<String, SourceTrack>>()
+        val cancelledKeys = mutableListOf<String>()
+        val items = LinkedHashMap<String, DownloadUi>()
+        for (key in st.downloadItems.keys) {
+            val track = inflightTracks[key] ?: continue // 理论不可达(入列先于条目);防御跳过
+            when (val ds = snap[key]) {
+                null -> cancelledKeys += key
+                else ->
+                    // 引擎在 snapshot() 内对终态条目除名:本次看到即为唯一一次,此后不再出现
+                    when (ds.phase) {
+                        Phase.COMPLETED -> finishedSuccess += key to track
+                        Phase.FAILED -> finishedFailed += key to track
+                        else -> items[key] = DownloadUi(percent = percentOf(ds))
+                    }
+            }
+        }
+        // 无终态且进度逐键未变(含停滞下载)→ 不动 state,免每 500ms 触发重组
+        val unchanged = items.size == st.downloadItems.size &&
+            items.all { (k, v) -> st.downloadItems[k] == v }
+        if (finishedSuccess.isEmpty() && finishedFailed.isEmpty() && cancelledKeys.isEmpty() && unchanged) {
+            return
+        }
+        _state.update { current ->
+            // 键合并写法:本次处理键(items,新鲜百分比/已收敛)覆盖;merge 读态之后
+            // downloadAt 新加的键(不在 processedKeys)原样保留,防陈旧读丢新条目
+            val processedKeys = st.downloadItems.keys
+            current.copy(
+                downloadItems = buildMap {
+                    for ((k, v) in current.downloadItems) if (k !in processedKeys) put(k, v)
+                    putAll(items)
+                },
+                downloadedKeys = if (finishedSuccess.isEmpty()) current.downloadedKeys else current.downloadedKeys + finishedSuccess.map { it.first },
+                toast = when {
+                    finishedSuccess.isNotEmpty() -> "下载完成:${finishedSuccess.last().second.title}"
+                    finishedFailed.isNotEmpty() -> "下载失败:${finishedFailed.last().second.title}"
+                    else -> current.toast
+                },
             )
         }
+        finishedSuccess.forEach { (key, _) -> inflightTracks.remove(key) }
+        finishedFailed.forEach { (key, _) -> inflightTracks.remove(key) }
+        cancelledKeys.forEach { inflightTracks.remove(it) }
+    }
+
+    /** 百分比换算:总量未知(<=0)→ -1(UI 显示占位符,除零不可能);有总量 → 0-99 封顶。 */
+    private fun percentOf(ds: DownloadState): Int =
+        if (ds.bytesTotal <= 0) -1 else ((ds.bytesSoFar * 100) / ds.bytesTotal).toInt().coerceIn(0, 99)
+
+    private companion object {
+        const val MSG_NOT_CONFIGURED = "服务器未配置,请联系库主"
+        const val MSG_SERVER_UNAVAILABLE = "音乐服务器暂不可用,请稍后再试"
+        const val MSG_AUTH_EXPIRED = "账号配置已过期,请更新 app"
+
+        /** 进度轮询周期:500ms 与人眼感知对齐,流量可忽略(引擎快照为纯内存读)。 */
+        const val DOWNLOAD_TICK_MS = 500L
     }
 }
-
-/**
- * 下载进度键:搜索模式曲目 = `sourceId:trackId`(UI 与 [com.mplayer.local.data.download.TrackDownloader]
- * 间的进度对账键与去重键;同一曲目跨页/刷新间稳定)。浏览模式的键不走此规则,直接用 entry.path
- * (见 [OnlineViewModel.downloadAt] 的 KDoc)。
- */
-fun downloadKeyOf(track: SourceTrack): String = "${track.sourceId}:${track.trackId}"

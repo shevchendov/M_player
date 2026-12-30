@@ -6,7 +6,7 @@ import com.mplayer.local.data.db.QueueSnapshotDao
 import com.mplayer.local.data.db.QueueSnapshotEntity
 import com.mplayer.local.data.queue.QueueSnapshot
 import com.mplayer.local.data.queue.QueueSnapshotCodec
-import com.mplayer.local.data.source.OnlineTrackId
+import com.mplayer.local.data.subsonic.SubsonicIds
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -91,8 +91,8 @@ class QueuePersistence(
             uris += item.localConfiguration?.uri?.toString() ?: continue
             titles += item.mediaMetadata.title?.toString()
             artists += item.mediaMetadata.artist?.toString()
-            // 仅存在线曲的 src: mediaId;本地曲 Media3 自动生成 UUID,不存(M3 Task 5)
-            mediaIds += item.mediaId.takeIf { it.startsWith(OnlineTrackId.MEDIA_PREFIX) }
+            // 仅存在线曲的 sub: mediaId;本地曲 Media3 自动生成 UUID,不存(v0.5.0)
+            mediaIds += item.mediaId.takeIf { it.startsWith(SubsonicIds.MEDIA_PREFIX) }
         }
         return QueueSnapshot(
             trackUris = uris,

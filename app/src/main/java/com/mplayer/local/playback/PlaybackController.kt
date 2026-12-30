@@ -11,8 +11,8 @@ import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.mplayer.local.ServiceLocator
 import com.mplayer.local.data.db.TrackEntity
-import com.mplayer.local.data.source.OnlineTrackId
 import com.mplayer.local.data.source.SourceTrack
+import com.mplayer.local.data.subsonic.SubsonicIds
 import com.mplayer.local.lyrics.EmbeddedLyricsReader
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -34,19 +34,23 @@ data class PlaybackUiState(
     val queueSize: Int = 0,
     /** 当前曲目 sourceUri(歌词 .lrc 查找经 DB 反查 dataPath 用;快照恢复路径兼容)。 */
     val currentUri: String? = null,
+    /** 当前曲目 mediaId(在线曲 = `sub:<songId>`,歌词在线路由用;本地 = Media3 UUID)。 */
+    val currentMediaId: String? = null,
     /** 播放失败提示(M3 Task 5;null=无错误;错误条 UI 由 Task 8 消费)。 */
     val playbackError: String? = null,
     /** 播放模式档位(syncState 由 repeatMode+shuffle 合成;UI 只读,切换走 cyclePlayMode)。 */
     val playMode: PlayMode = PlayMode.SEQUENCE,
 )
 
-/** 队列编辑行 UI 模型(队列页用);uri 供 LazyColumn 稳定 key(终审 M1)。 */
+/** 队列编辑行 UI 模型(队列页用);uri 供 LazyColumn 稳定 key(终审 M1);mediaId 供在线判定。 */
 data class QueueItemUi(
     val index: Int,
     val title: String,
     val artist: String?,
     val isCurrent: Boolean,
     val uri: String?,
+    /** 在线曲 = `sub:<songId>`;本地曲 = Media3 自动 UUID。 */
+    val mediaId: String? = null,
 )
 
 /** 队列构建纯函数:isCurrent 标记 + title 缺省 `—`(fake timeline 可测)。 */
@@ -56,6 +60,7 @@ fun buildQueueItems(
     artistAt: (Int) -> String?,
     currentIndex: Int,
     uriAt: (Int) -> String? = { null },
+    mediaIdAt: (Int) -> String? = { null },
 ): List<QueueItemUi> = (0 until count).map { i ->
     QueueItemUi(
         index = i,
@@ -63,25 +68,29 @@ fun buildQueueItems(
         artist = artistAt(i),
         isCurrent = i == currentIndex,
         uri = uriAt(i),
+        mediaId = mediaIdAt(i),
     )
 }
 
-/** 在线伪 uri 前缀(与 [OnlineTrackId.URI_SCHEME] 一致):队列/迷你条按它识别在线曲。 */
-private const val ONLINE_URI_PREFIX = OnlineTrackId.URI_SCHEME + ":"
-
 /**
  * 队列行展示标题(Task 8 纯函数,QueueScreen 渲染调用):
- * uri 以 `mplayer-src:` 开头(在线伪 uri)→「[在线] <标题|—>」;本地曲原样,标题缺失用 —。
+ * mediaId 为 `sub:` 形态(在线曲)→「[在线] <标题|—>」;本地曲原样,标题缺失用 —。
  */
-fun queueDisplayTitle(title: String?, uri: String?): String {
+fun queueDisplayTitle(title: String?, mediaId: String?): String {
     val base = title ?: "—"
-    return if (uri != null && uri.startsWith(ONLINE_URI_PREFIX)) "[在线] $base" else base
+    return if (mediaId != null && SubsonicIds.fromMediaId(mediaId) != null) "[在线] $base" else base
+}
+
+/** 混排入队项(v0.5.0 修订 3:歌单可本地/在线混排):本地/在线二选一。 */
+sealed interface PlayEntry {
+    data class Local(val track: TrackEntity) : PlayEntry
+    data class Online(val track: SourceTrack) : PlayEntry
 }
 
 /**
  * 曲库/歌单行是否当前播放曲(高亮判定):currentUri 与行 sourceUri 同源
  * (playTracks 以 sourceUri 建 MediaItem,syncState 回读 toString),字符串精确相等即匹配;
- * 守卫 currentUri 空/blank(未播放、清队列后),在线伪 uri(mplayer-src://…)与本地行恒不等。
+ * 守卫 currentUri 空/blank(未播放、清队列后);在线曲 uri = stream URL,与本地 sourceUri 恒不等。
  */
 fun PlaybackUiState.isCurrentTrack(sourceUri: String?): Boolean =
     !currentUri.isNullOrBlank() && currentUri == sourceUri
@@ -138,11 +147,16 @@ interface QueueOps {
  */
 class PlaybackController(
     context: Context,
-    /** 播放错误时的直链缓存逐出动作;测试注入 fake,生产缺省 null → 走 ServiceLocator 单例(见 handlePlayerError)。 */
-    private val clearUrlCacheOnError: (() -> Unit)? = null,
+    /** 在线曲 stream URL 拼接(songId → 直链);测试注入 fake,缺省 null → 生产走 ServiceLocator 单例(见 urlOf)。 */
+    private val streamUrlOf: ((songId: String) -> String)? = null,
 ) : QueueOps {
 
     private val appContext = context.applicationContext
+
+    /** 在线直链拼接入口:测试注入优先,生产回落 ServiceLocator 单例。 */
+    private fun urlOf(songId: String): String =
+        streamUrlOf?.invoke(songId) ?: ServiceLocator.subsonicRepository(appContext).streamUrl(songId)
+
     private var controller: MediaController? = null
 
     private val _state = MutableStateFlow(PlaybackUiState())
@@ -190,14 +204,10 @@ class PlaybackController(
 
     /**
      * 播放错误统一处理(listener.onPlayerError 一行委托,测试可直接打本入口):
-     * 1. 逐出在线直链缓存——解析成功但直链本身 404/过期时,坏 URL 坐在 TTL 缓存里,
-     *    retryCurrent 在 10 分钟窗口内会确定性复用;逐出后下次播放必然重新解析
-     *    (评审 round 1 Important #2;代价:错误后一次额外网络请求);
-     * 2. 置错误态"播放失败"。
+     * 置错误态"播放失败"。stream URL 长期有效(token 密码派生),无需直链缓存逐出——
+     * 播放失败多为网络抖动/服务器不可达,重试由用户决定。
      */
     internal fun handlePlayerError() {
-        if (clearUrlCacheOnError != null) clearUrlCacheOnError()
-        else ServiceLocator.onlineUriResolver(appContext).clearCache()
         _state.value = _state.value.copy(playbackError = "播放失败")
     }
 
@@ -215,6 +225,7 @@ class PlaybackController(
             artistAt = { i -> player.getMediaItemAt(i).mediaMetadata.artist?.toString() },
             currentIndex = player.currentMediaItemIndex,
             uriAt = { i -> player.getMediaItemAt(i).localConfiguration?.uri?.toString() },
+            mediaIdAt = { i -> player.getMediaItemAt(i).mediaId },
         )
     }
 
@@ -253,49 +264,52 @@ class PlaybackController(
         controller = null
     }
 
-    fun playTracks(tracks: List<TrackEntity>, startIndex: Int) {
+    fun playTracks(tracks: List<TrackEntity>, startIndex: Int) =
+        playEntries(tracks.map { PlayEntry.Local(it) }, startIndex)
+
+    /**
+     * 在线曲入队播放(v0.5.0 Subsonic):委托 [playEntries]。
+     */
+    fun playSourceTracks(tracks: List<SourceTrack>, startIndex: Int) =
+        playEntries(tracks.map { PlayEntry.Online(it) }, startIndex)
+
+    /**
+     * 混排入队播放(v0.5.0 修订 3/5:歌单本地/在线混排):空列表 no-op;startIndex 越界钳制。
+     * 本地行 = uri 挂 sourceUri(Media3 自动 mediaId);在线行 = **零解析**直接挂 stream URL
+     * (id+认证参数本地可拼、长期有效)+ mediaId 挂 `sub:<songId>`。UI 线程安全。
+     */
+    fun playEntries(entries: List<PlayEntry>, startIndex: Int) {
         val c = controller ?: return
-        if (tracks.isEmpty()) return
-        val items = tracks.map { t ->
-            MediaItem.Builder()
-                .setUri(t.sourceUri)
-                .setMediaMetadata(
-                    MediaMetadata.Builder()
-                        .setTitle(t.title)
-                        .setArtist(t.artist)
-                        .build(),
-                )
-                .build()
-        }
+        if (entries.isEmpty()) return
+        val items = entries.map { it.toMediaItem() }
         c.setMediaItems(items, startIndex.coerceIn(0, items.lastIndex), 0)
         c.prepare()
         c.play()
     }
 
-    /**
-     * 在线音源入队播放(M3 Task 5):空列表 no-op;startIndex 越界钳制。
-     * **零网络、UI 线程安全**:uri 挂伪协议、mediaId 挂 src: 标识,元数据直接来自搜索结果;
-     * 真直链在播放期由 [OnlineUriResolver] 在 loader 线程解析。
-     */
-    fun playSourceTracks(tracks: List<SourceTrack>, startIndex: Int) {
-        val c = controller ?: return
-        if (tracks.isEmpty()) return
-        val items = tracks.map { t ->
-            MediaItem.Builder()
-                .setUri(OnlineTrackId.pseudoUri(t.sourceId, t.trackId))
-                .setMediaId(OnlineTrackId.mediaId(t.sourceId, t.trackId))
-                .setMediaMetadata(
-                    MediaMetadata.Builder()
-                        .setTitle(t.title)
-                        .setArtist(t.artist)
-                        .setAlbumTitle(t.album)
-                        .build(),
-                )
-                .build()
-        }
-        c.setMediaItems(items, startIndex.coerceIn(0, items.lastIndex), 0)
-        c.prepare()
-        c.play()
+    /** 单条混排项 → MediaItem(本地/在线分型;playEntries 与 enqueueEntries 共用)。 */
+    private fun PlayEntry.toMediaItem(): MediaItem = when (this) {
+        is PlayEntry.Local -> MediaItem.Builder()
+            .setUri(track.sourceUri)
+            .setMediaMetadata(
+                MediaMetadata.Builder()
+                    .setTitle(track.title)
+                    .setArtist(track.artist)
+                    .build(),
+            )
+            .build()
+
+        is PlayEntry.Online -> MediaItem.Builder()
+            .setUri(urlOf(track.trackId))
+            .setMediaId(SubsonicIds.mediaId(track.trackId))
+            .setMediaMetadata(
+                MediaMetadata.Builder()
+                    .setTitle(track.title)
+                    .setArtist(track.artist)
+                    .setAlbumTitle(track.album)
+                    .build(),
+            )
+            .build()
     }
 
     /** 错误条「重试」(Task 8 接线):回到当前曲从头播;成功 → STATE_READY 自动清错误态。 */
@@ -413,6 +427,18 @@ class PlaybackController(
         }
     }
 
+    /** 追加混排段到现有队列尾部(v0.5.0 歌单混排扩展);语义同 [enqueueAll]。 */
+    fun enqueueEntries(entries: List<PlayEntry>) {
+        val c = controller ?: return
+        if (entries.isEmpty()) return
+        val wasEmpty = c.mediaItemCount == 0
+        c.addMediaItems(entries.map { it.toMediaItem() })
+        if (wasEmpty) {
+            c.prepare()
+            c.play()
+        }
+    }
+
     private fun syncState(player: Player) {
         val item = player.currentMediaItem
         // copy 而非重建:onEvents 在 onPlayerError 之后派发,重建会抹掉错误态(保 playbackError)
@@ -425,6 +451,7 @@ class PlaybackController(
             artist = item?.mediaMetadata?.artist?.toString(),
             queueSize = player.mediaItemCount,
             currentUri = item?.localConfiguration?.uri?.toString(),
+            currentMediaId = item?.mediaId,
             playMode = playModeFrom(player.repeatMode, player.shuffleModeEnabled),
         )
     }

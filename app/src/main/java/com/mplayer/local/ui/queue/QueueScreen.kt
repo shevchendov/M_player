@@ -141,11 +141,11 @@ private fun QueueRow(
             .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        // spec §6 装饰:当前曲目 [正在播放] 前缀;在线曲(mplayer-src: 伪 uri)加「[在线] 」前缀(Task 8)
+        // spec §6 装饰:当前曲目 [正在播放] 前缀;在线曲(`sub:` mediaId)加「[在线] 」前缀
         val prefix = if (item.isCurrent) "[正在播放] " else ""
         Column(Modifier.weight(1f)) {
             Text(
-                text = prefix + queueDisplayTitle(item.title, item.uri),
+                text = prefix + queueDisplayTitle(item.title, item.mediaId),
                 style = MplayerType.trackTitle,
                 color = c.ink,
                 maxLines = 1,

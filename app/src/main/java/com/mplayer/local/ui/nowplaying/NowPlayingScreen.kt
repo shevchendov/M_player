@@ -26,7 +26,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mplayer.local.lyrics.Lyrics
 import com.mplayer.local.lyrics.LyricsResolver
-import com.mplayer.local.data.source.OnlineTrackId
+import com.mplayer.local.data.subsonic.SubsonicIds
 import com.mplayer.local.playback.PlaybackController
 import com.mplayer.local.playback.PlaybackUiState
 import com.mplayer.local.playback.PlayMode
@@ -62,21 +62,21 @@ fun NowPlayingScreen(
     onOpenQueue: () -> Unit = {},
     // 「+ 歌单」入口(添加到歌单 2026-12-07):仅本地曲;null(在线曲/无播放)不显示键
     onAddToPlaylist: (() -> Unit)? = null,
-    // 在线歌词链(M3 Task 5,最后一级);null 或未接线 → 在线曲显示 暂无歌词
-    onlineLyrics: (suspend (uri: String) -> Lyrics?)? = null,
+    // 在线歌词链(v0.5.0 Subsonic,最后一级);null 或未接线 → 在线曲显示 暂无歌词
+    onlineLyrics: (suspend (mediaId: String) -> Lyrics?)? = null,
 ) {
     val c = MplayerTheme.colors
     val embedded by controller.embeddedLyrics.collectAsStateWithLifecycle()
 
-    // 歌词解析:曲目(URI)或内嵌歌词变化时重算;UI 线程只做状态写,文件 I/O 在 lambda 内切 IO
-    // 在线曲(mplayer-src: 伪 uri)两路互斥:走 onlineLyrics 链,不做本地 .lrc 查找(不叠加)
+    // 歌词解析:曲目(mediaId)或内嵌歌词变化时重算;UI 线程只做状态写,文件 I/O 在 lambda 内切 IO
+    // 在线曲(`sub:` mediaId)两路互斥:走 onlineLyrics 链,不做本地 .lrc 查找(不叠加)
     var lyrics by remember { mutableStateOf<Lyrics?>(null) }
-    LaunchedEffect(state.currentUri, embedded) {
-        val uri = state.currentUri
-        lyrics = if (uri != null && uri.startsWith(OnlineTrackId.URI_SCHEME + ":")) {
-            onlineLyrics?.invoke(uri)
+    LaunchedEffect(state.currentMediaId, embedded) {
+        val mediaId = state.currentMediaId
+        lyrics = if (mediaId != null && SubsonicIds.fromMediaId(mediaId) != null) {
+            onlineLyrics?.invoke(mediaId)
         } else {
-            val found = uri?.let { lookupDataPath(it) }
+            val found = state.currentUri?.let { lookupDataPath(it) }
             resolver.resolve(
                 dataPath = found?.first,
                 embedded = embedded,
