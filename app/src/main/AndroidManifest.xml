@@ -26,6 +26,8 @@
          targetSdk 28+ 平台默认禁明文,不声明则 API 28+ 真机全部「网络错误」;产品前提为用户自配的内网源 -->
     <application
         android:allowBackup="true"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
         android:label="@string/app_name"
         android:supportsRtl="true"
         android:theme="@style/Theme.Mplayer"

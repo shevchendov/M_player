@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 桌面图标背景层:纸白(亮色主题 paper=#FFFFFF),与 app 视觉底色同源 -->
+<resources>
+    <color name="ic_launcher_background">#FFFFFF</color>
+</resources>

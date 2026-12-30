@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 桌面图标前景(V5 音轨阶梯,2026-12-30 用户选版):五根阶梯竖线,均衡器峰形。
+     画布 108x108(自适应图标规范),图形居安全区(21~87)中央——圆形/方圆遮罩裁切不损。
+     全直线几何,黑白铁律(fillColor 仅墨黑;背景层纸白见 ic_launcher_background)。 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#000000"
+        android:pathData="M35.5,47h5v14h-5z" />
+    <path
+        android:fillColor="#000000"
+        android:pathData="M43.5,43h5v22h-5z" />
+    <path
+        android:fillColor="#000000"
+        android:pathData="M51.5,39h5v30h-5z" />
+    <path
+        android:fillColor="#000000"
+        android:pathData="M59.5,43h5v22h-5z" />
+    <path
+        android:fillColor="#000000"
+        android:pathData="M67.5,47h5v14h-5z" />
+</vector>
