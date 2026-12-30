@@ -22,9 +22,12 @@
 3. **盯 CI**（构建约 3-8 分钟）：
    - 查状态：`GET /repos/shevchendov/M_player/actions/runs?per_page=1`（public 仓库免 token；**不要整体 ConvertFrom-Json，会炸**，用 Select-String 抠 `"status"` / `"conclusion"` 字段）
    - 建 automation 每 5 分钟轮询汇报，绿/红均汇报后删任务，设 expires 兜底
+   - **automation 的 prompt 必须内嵌动作链（2026-12-30 固化，防跳步）：绿 → 删任务 → PATCH Release 说明（第 4 步）→ 再下载 APK 装机（第 5 步）**。不允许只汇报「构建成功」就把第 4 步留给之后
    - 红则拉日志：`GET .../runs/{id}/logs`（要 token：`git credential fill` 取，**全程不回显**）
 4. **写 Release 说明（必做，不得只留自动 notes）**：
    - CI 自动 notes 只认 PR，直接 push 的 commit 不进列表——**必须 PATCH body**
+   - **CI 绿后立即执行本步，先于装机验证，不等用户提醒**（v0.5.0/v0.5.1 连漏两次，事故级）
+   - 宣告发版完成前自查：`GET /releases/tags/vX.Y.Z?cachebust=<时间戳>` 确认 body 非空
    - 先给用户过目文案，确认后执行：
      ```
      GET /releases/tags/vX.Y.Z → 取 release id
