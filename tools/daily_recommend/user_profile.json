@@ -1,0 +1,12 @@
+{
+  "gender": null,
+  "birth_year": 1989,
+  "region": "广东广州",
+  "education": "本科",
+  "relationship": "恋爱中",
+  "lang_quota": {"粤": 0.35, "国": 0.40, "英": 0.15, "日": 0.10},
+  "count": 30,
+  "exclude_days": 30,
+  "retain_days": 7,
+  "_注释": "lang_quota 可随时调（因子表驱动）；exclude_days=冷却窗口（池不足自动放宽）；retain_days=下架天数"
+}
