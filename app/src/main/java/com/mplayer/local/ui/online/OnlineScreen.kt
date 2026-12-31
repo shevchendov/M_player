@@ -45,14 +45,15 @@ import com.mplayer.local.ui.theme.MplayerType
 /**
  * 在线 Tab 内容区(v0.5.0 Subsonic,零设置 §八):
  * - 单一内置音源,无源选择条;未配置 → 空态「服务器未配置 [去设置]」;
- * - **内容先行**(修订 2026-12-30,三轮评审通过):进 Tab 自动加载全库(20 首/页,加载更多按需),
- *   列表直出点播;搜索框保留——输入+点[搜索]出搜索结果,清空自动回全库;
+ * - **全量列表**(2026-12-30 改版):进 Tab 自动拉全库(分页循环到空页,一次到位),
+ *   所见即全库 —— 播放队列覆盖全部曲目;搜索框输入即过滤(本地内存,零请求),
+ *   清空回全库;过滤态点播 = 过滤子集入队;
  * - 长按滑出 [+歌单](修订 3:在线曲唯一长按产物;T5 混排原语承接,
  *   写入由 MainActivity 托管分流);已下载行同面板追加「删除」;收起契约对齐乐库
  *   (展开行点按收起/滚动收起/背景点按收起);
  * - 行尾下载(2026-12-30,参考旧版):多态按钮 ⬇ 发起 → 在途百分比(点按=取消,S1)
  *   → 已下载 ✓ 弱化;完成/失败/删除结果走系统 toast;
- * - 错误一行可行动(修订 1):服务器不可达/账号过期分类文案;浏览模式失败附 [重试];
+ * - 错误一行可行动(修订 1):服务器不可达/账号过期分类文案;失败附 [重试];
  * - 空库态明示流量参考值(修订 2):128k 转码 ≈ 58MB/小时。
  */
 @Composable
@@ -77,7 +78,7 @@ fun OnlinePane(
     // 长按滑出 pane 级单行展开(乐库/歌单详情同范式):键与 LazyColumn item key 同源,
     // 对重复曲目免疫;收起契约 = 点展开行收起(不播放)/滚动收起/背景点按收起
     var revealedKey by remember { mutableStateOf<String?>(null) }
-    // 结果集替换(新搜索/loadMore)即清展开态,防跨搜索同下标同 trackId 键撞上自动展开(终审 P2-1)
+    // 结果集替换(过滤/重拉)即清展开态,防跨搜索同下标同 trackId 键撞上自动展开(终审 P2-1)
     LaunchedEffect(state.results) {
         revealedKey = null
     }
@@ -124,18 +125,11 @@ fun OnlinePane(
                     },
                     modifier = Modifier.weight(1f),
                 )
-                TapText(
-                    text = "[搜索]",
-                    style = MplayerType.sectionTab,
-                    color = c.ink,
-                    enabled = !state.searching, // 搜索中置灰(VM 并发守卫的双保险)
-                    onClick = model::search,
-                )
+                // 全量列表 + 本地过滤(2026-12-30):输入即过滤,无搜索按钮/请求
             }
             HorizontalRule()
 
-            // 错误一行(加载失败/搜索失败,null 不占位);浏览模式失败附 [重试](评审修订 A:
-            // 自动加载场景失败必须可自救);搜索失败重试 = 重新点 [搜索],语义更准
+            // 错误一行(加载失败,null 不占位);失败附 [重试](评审修订 A:自动加载场景必须可自救)
             state.errorMessage?.let { error ->
                 Column(
                     Modifier
@@ -143,26 +137,25 @@ fun OnlinePane(
                         .padding(horizontal = 16.dp, vertical = 8.dp),
                 ) {
                     Text(text = error, style = MplayerType.sectionTab, color = c.ink)
-                    if (state.browsing) {
-                        TapText(
-                            text = "[重试]",
-                            style = MplayerType.sectionTab,
-                            color = c.ink,
-                            enabled = !state.searching,
-                            onClick = model::browse,
-                            modifier = Modifier.padding(top = 8.dp),
-                        )
-                    }
+                    TapText(
+                        text = "[重试]",
+                        style = MplayerType.sectionTab,
+                        color = c.ink,
+                        enabled = !state.loading,
+                        onClick = model::browse,
+                        modifier = Modifier.padding(top = 8.dp),
+                    )
                 }
             }
 
             if (state.results.isEmpty()) {
                 when {
-                    state.searching -> PaneMessage(if (state.browsing) "[加载中…]" else "[搜索中…]")
-                    state.browsing ->
-                        // 空库态(修订 B):可行动文案 + 流量参考值知情(修订 C,列表态不常驻)
-                        PaneMessage("曲库还是空的,请联系库主", sub = "流量播放约 58MB/小时(128k 转码)")
-                    else -> PaneMessage("暂无结果")
+                    state.loading -> PaneMessage("[加载中…]")
+                    // 失败态:错误行 + [重试] 已表达,空态文案不再并存(诚实降级)
+                    state.errorMessage != null -> Unit
+                    state.query.isNotBlank() -> PaneMessage("暂无结果")
+                    // 空库态(修订 B):可行动文案 + 流量参考值知情(修订 C,列表态不常驻)
+                    else -> PaneMessage("曲库还是空的,请联系库主", sub = "流量播放约 58MB/小时(128k 转码)")
                 }
             } else {
                 LazyColumn(
@@ -200,22 +193,6 @@ fun OnlinePane(
                             },
                         )
                         HorizontalRule()
-                    }
-                    if (state.canLoadMore) {
-                        item(key = "load_more") {
-                            Box(
-                                Modifier.fillMaxWidth().padding(vertical = 4.dp),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                TapText(
-                                    text = "[加载更多]",
-                                    style = MplayerType.sectionTab,
-                                    color = c.ink,
-                                    enabled = !state.searching,
-                                    onClick = model::loadMore,
-                                )
-                            }
-                        }
                     }
                 }
             }

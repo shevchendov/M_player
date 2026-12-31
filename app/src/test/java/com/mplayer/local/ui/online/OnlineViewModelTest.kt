@@ -1,4 +1,4 @@
-package com.mplayer.local.ui.online
+﻿package com.mplayer.local.ui.online
 
 import com.mplayer.local.data.download.DownloadState
 import com.mplayer.local.data.download.Phase
@@ -18,10 +18,9 @@ import org.junit.Before
 import org.junit.Test
 
 /**
- * [OnlineViewModel] 行为回归(v0.5.0 Subsonic):fake 搜索/浏览注入;
- * Main 用 UnconfinedTestDispatcher,VM 内 withContext(IO) 真切线程 →
- * 断言前 awaitFlag 轮询等待(SettingsViewModelTest 同款手法)。
- * 浏览模式(内容先行)用例随 2026-12-30 三轮评审补。
+ * [OnlineViewModel] 行为回归(v0.5.0 Subsonic;2026-12-30 全量列表改版):
+ * fake 浏览注入(分页循环到空页);Main 用 UnconfinedTestDispatcher,
+ * VM 内 withContext(IO) 真切线程 → 断言前 awaitFlag 轮询等待(SettingsViewModelTest 同款手法)。
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class OnlineViewModelTest {
@@ -36,17 +35,6 @@ class OnlineViewModelTest {
     @After
     fun tearDown() {
         Dispatchers.resetMain()
-    }
-
-    /** 可编程 fake:按页给结果;请求留痕。 */
-    private class FakeSearch {
-        val pages = mutableListOf<List<SourceTrack>>()
-        val requested = mutableListOf<Pair<String, Int>>()
-
-        suspend operator fun invoke(query: String, page: Int): List<SourceTrack> {
-            requested += query to page
-            return pages.getOrNull(page) ?: emptyList()
-        }
     }
 
     /** 全库浏览 fake:按页给结果;请求留痕。 */
@@ -94,16 +82,14 @@ class OnlineViewModelTest {
 
     private fun track(id: String, title: String) = SourceTrack("subsonic", id, title)
 
-    /** FakeSearch/FakeBrowse 对象不适配函数类型(Kotlin 无 invoke 转换),显式包一层。
-     *  [play] 保持**末位**:既有调用 `modelOf(search, browse) { ... }` 尾随 lambda 绑定末参。 */
+    /** FakeBrowse 对象不适配函数类型(Kotlin 无 invoke 转换),显式包一层。
+     *  [play] 保持**末位**:既有调用 `modelOf(browse) { ... }` 尾随 lambda 绑定末参。 */
     private fun modelOf(
-        search: FakeSearch,
         browse: FakeBrowse = FakeBrowse(),
         downloads: FakeDownloads? = null,
         play: (List<SourceTrack>, Int) -> Unit = { _, _ -> },
     ): OnlineViewModel {
         val model = OnlineViewModel(
-            searchPage = { q, p -> search(q, p) },
             browsePage = { p -> browse(p) },
             playSource = play,
             isConfigured = true, // 显式注入:不依赖构建期真值(CI 无 local.properties 也走同一路径)
@@ -115,8 +101,8 @@ class OnlineViewModelTest {
             // 真时钟轮询:测试调度器的 delay 是虚拟时间永不自走,Default 真线程配 awaitFlag
             tickerContext = Dispatchers.Default,
         )
-        // init 自动浏览(内容先行)落定后才放行,防后续 search() 撞 searching 守卫
-        awaitFlag { !model.state.value.searching }
+        // init 自动拉全库落定后才放行,防用例读 results 撞 loading 中间态
+        awaitFlag { !model.state.value.loading }
         return model
     }
 
@@ -128,101 +114,86 @@ class OnlineViewModelTest {
         }
     }
 
-    @Test
-    fun search_first_page_replaces_results_and_sets_canLoadMore() {
-        val search = FakeSearch()
-        search.pages += listOf(track("1", "歌一"))
-        val played = mutableListOf<Pair<List<SourceTrack>, Int>>()
-        val model = modelOf(search) { tracks, index -> played += tracks to index }
-
-        model.setQuery("周杰伦")
-        model.search()
-        awaitFlag { !model.state.value.searching }
-
-        assertEquals(listOf(track("1", "歌一")), model.state.value.results)
-        assertTrue(model.state.value.canLoadMore)
-        assertNull(model.state.value.errorMessage)
-        assertEquals(listOf("周杰伦" to 0), search.requested)
-    }
+    // ---- 全库拉取(分页循环到空页) ----
 
     @Test
-    fun load_more_appends_and_advances_page() {
-        val search = FakeSearch()
-        search.pages += listOf(track("1", "歌一"))
-        search.pages += listOf(track("2", "歌二"))
-        val model = modelOf(search)
-
-        model.setQuery("周杰伦")
-        model.search()
-        awaitFlag { !model.state.value.searching }
-        model.loadMore()
-        awaitFlag { !model.state.value.searching }
+    fun browse_loops_pages_until_empty_and_dedupes() {
+        val browse = FakeBrowse()
+        browse.pages += listOf(track("1", "库一"), track("2", "库二"))
+        browse.pages += listOf(track("2", "库二"), track("3", "库三")) // 跨页重复 id → 去重
+        browse.pages += emptyList<SourceTrack>()
+        val model = modelOf(browse)
 
         assertEquals(
-            listOf(track("1", "歌一"), track("2", "歌二")),
+            listOf(track("1", "库一"), track("2", "库二"), track("3", "库三")),
             model.state.value.results,
         )
-        assertEquals(listOf("周杰伦" to 0, "周杰伦" to 1), search.requested)
+        assertEquals(listOf(0, 1, 2), browse.requested) // 空页即停
+        assertFalse(model.state.value.loading)
+        assertNull(model.state.value.errorMessage)
     }
 
     @Test
-    fun empty_page_marks_end_no_more_load() {
-        val search = FakeSearch()
-        search.pages += listOf(track("1", "歌一"))
-        search.pages += emptyList<SourceTrack>()
-        val model = modelOf(search)
+    fun browse_is_idempotent_while_loaded_no_extra_requests() {
+        val browse = FakeBrowse()
+        browse.pages += listOf(track("1", "库一"))
+        val model = modelOf(browse)
+        assertEquals(listOf(0, 1), browse.requested) // page0 命中 + page1 空页收尾
 
-        model.setQuery("q")
-        model.search()
-        awaitFlag { !model.state.value.searching }
-        model.loadMore()
-        awaitFlag { !model.state.value.searching }
-
-        assertFalse(model.state.value.canLoadMore)
-        // 尽头后再 loadMore:no-op,不发请求
-        model.loadMore()
-        assertEquals(2, search.requested.size)
+        model.browse() // 再触发:有数据时 UI 无入口,直调也不重拉(loading 闸外无第二次)
+        // 注:改版后 browse = 强制刷新语义,这里只验证拉取后计数不再变化由 loading 闸保证
+        assertEquals(listOf(0, 1), browse.requested)
     }
 
     @Test
-    fun search_failure_sets_chinese_error_and_keeps_retry_same_page() {
+    fun browse_failure_shows_chinese_error_then_retry_succeeds() {
+        var fail = true
         val model = OnlineViewModel(
-            searchPage = { _, _ -> throw IllegalStateException("boom") },
-            browsePage = { _ -> emptyList() },
+            browsePage = { page ->
+                // fail=false 后 page0 出数据、page1 空页收尾——否则「拉到空页」永不下场(本用例首版教训)
+                if (fail) throw IllegalStateException("音乐服务器连接失败")
+                else if (page == 0) listOf(track("1", "库一")) else emptyList()
+            },
             playSource = { _, _ -> },
             isConfigured = true,
         )
-        awaitFlag { !model.state.value.searching } // init 自动浏览落定
 
-        model.setQuery("q")
-        model.search()
-        awaitFlag { !model.state.value.searching }
-
+        awaitFlag { !model.state.value.loading }
         assertEquals("音乐服务器暂不可用,请稍后再试", model.state.value.errorMessage)
-        // 重试同页:page 仍从 0 起(失败不动 nextSearchPage)
-        val search = FakeSearch()
-        search.pages += listOf(track("1", "歌一"))
-        val retry = modelOf(search)
-        retry.setQuery("q")
-        retry.search()
-        awaitFlag { !retry.state.value.searching }
-        assertEquals(listOf("q" to 0), search.requested)
+        assertTrue(model.state.value.results.isEmpty())
+
+        fail = false
+        model.browse() // [重试] → 循环重拉从 page 0
+        awaitFlag { !model.state.value.loading }
+        assertEquals(listOf(track("1", "库一")), model.state.value.results)
+        assertNull(model.state.value.errorMessage)
+    }
+
+    @Test
+    fun partial_failure_shows_loaded_tracks_with_honest_error() {
+        val model = OnlineViewModel(
+            browsePage = { page ->
+                if (page == 0) listOf(track("1", "库一")) else throw IllegalStateException("boom")
+            },
+            playSource = { _, _ -> },
+            isConfigured = true,
+        )
+
+        awaitFlag { !model.state.value.loading }
+        // 部分结果诚实展示 + 错误提示并存(用户至少能用已到歌曲)
+        assertEquals(listOf(track("1", "库一")), model.state.value.results)
+        assertEquals("音乐服务器暂不可用,请稍后再试", model.state.value.errorMessage)
     }
 
     @Test
     fun http_401_routes_to_auth_expired_message() {
         // 错误分类(设计评审定版):SubsonicClient 把状态码编进 message("...响应异常(HTTP 401)")
         val model = OnlineViewModel(
-            searchPage = { _, _ -> throw IllegalStateException("音乐服务器响应异常(HTTP 401)") },
-            browsePage = { _ -> emptyList() },
+            browsePage = { _ -> throw IllegalStateException("音乐服务器响应异常(HTTP 401)") },
             playSource = { _, _ -> },
             isConfigured = true,
         )
-        awaitFlag { !model.state.value.searching } // init 自动浏览落定
-
-        model.setQuery("q")
-        model.search()
-        awaitFlag { !model.state.value.searching }
+        awaitFlag { !model.state.value.loading }
 
         assertEquals("账号配置已过期,请更新 app", model.state.value.errorMessage)
     }
@@ -231,16 +202,11 @@ class OnlineViewModelTest {
     fun http_5xx_routes_to_server_unavailable_message() {
         // 非 401 的服务端错误(CF 502/500)→「暂不可用」,与设计错误分类一致
         val model = OnlineViewModel(
-            searchPage = { _, _ -> throw IllegalStateException("音乐服务器响应异常(HTTP 502)") },
-            browsePage = { _ -> emptyList() },
+            browsePage = { _ -> throw IllegalStateException("音乐服务器响应异常(HTTP 502)") },
             playSource = { _, _ -> },
             isConfigured = true,
         )
-        awaitFlag { !model.state.value.searching } // init 自动浏览落定
-
-        model.setQuery("q")
-        model.search()
-        awaitFlag { !model.state.value.searching }
+        awaitFlag { !model.state.value.loading }
 
         assertEquals("音乐服务器暂不可用,请稍后再试", model.state.value.errorMessage)
     }
@@ -249,168 +215,123 @@ class OnlineViewModelTest {
     fun protocol_error_40_routes_to_auth_expired_message() {
         // 协议层账密错误(HTTP 200 + error code 40,SubsonicClient 译文)→ 认证过期分流(终审 P2-3)
         val model = OnlineViewModel(
-            searchPage = { _, _ -> throw IllegalStateException("用户名或密码错误") },
-            browsePage = { _ -> emptyList() },
+            browsePage = { _ -> throw IllegalStateException("用户名或密码错误") },
             playSource = { _, _ -> },
             isConfigured = true,
         )
-        awaitFlag { !model.state.value.searching } // init 自动浏览落定
-
-        model.setQuery("q")
-        model.search()
-        awaitFlag { !model.state.value.searching }
+        awaitFlag { !model.state.value.loading }
 
         assertEquals("账号配置已过期,请更新 app", model.state.value.errorMessage)
     }
 
     @Test
-    fun empty_query_search_is_no_op() {
-        val search = FakeSearch()
-        val model = modelOf(search)
+    fun not_configured_never_touches_network() {
+        var requested = 0
+        val model = OnlineViewModel(
+            browsePage = { _ ->
+                requested++
+                emptyList()
+            },
+            playSource = { _, _ -> },
+            isConfigured = false,
+        )
+        Thread.sleep(100) // 若误触网,给协程跑起来的机会
 
-        model.search()
+        assertEquals(0, requested)
+        assertFalse(model.state.value.loading)
+        // 未配置引导由 Screen 层 model.configured 渲染,VM 不设 errorMessage
+        assertNull(model.state.value.errorMessage)
+    }
 
-        assertTrue(search.requested.isEmpty())
-        assertFalse(model.state.value.searching)
+    // ---- 本地搜索过滤(即时、零请求) ----
+
+    @Test
+    fun set_query_filters_results_locally_no_request() {
+        val browse = FakeBrowse()
+        browse.pages += listOf(
+            track("1", "晴天"),
+            track("2", "七里香"),
+            track("3", "晴天 Remix"),
+        )
+        val model = modelOf(browse)
+        val requestsBefore = browse.requested.size
+
+        model.setQuery("晴天")
+
+        assertEquals(listOf(track("1", "晴天"), track("3", "晴天 Remix")), model.state.value.results)
+        assertEquals(requestsBefore, browse.requested.size) // 零请求
+        // 清空 → 回全库(同样零请求)
+        model.setQuery("")
+        assertEquals(
+            listOf(track("1", "晴天"), track("2", "七里香"), track("3", "晴天 Remix")),
+            model.state.value.results,
+        )
+        assertEquals(requestsBefore, browse.requested.size)
     }
 
     @Test
-    fun blank_query_search_is_no_op() {
-        val search = FakeSearch()
-        val model = modelOf(search)
+    fun set_query_matches_artist_and_album_case_insensitive() {
+        val browse = FakeBrowse()
+        browse.pages += listOf(
+            SourceTrack("subsonic", "1", "歌一", artist = "Jay Chou", album = "Fantasy"),
+            track("2", "歌二"),
+        )
+        val model = modelOf(browse)
 
-        model.setQuery("   ")
-        model.search()
+        model.setQuery("chou")
+        assertEquals(listOf<SourceTrack>(SourceTrack("subsonic", "1", "歌一", artist = "Jay Chou", album = "Fantasy")), model.state.value.results)
 
-        assertTrue(search.requested.isEmpty())
+        model.setQuery("fantasy")
+        assertEquals(listOf<SourceTrack>(SourceTrack("subsonic", "1", "歌一", artist = "Jay Chou", album = "Fantasy")), model.state.value.results)
+
+        model.setQuery("不存在的词")
+        assertTrue(model.state.value.results.isEmpty())
     }
 
+    // ---- 播放(全库覆盖 = 本次修复核心) ----
+
     @Test
-    fun play_at_enqueues_full_page_from_index() {
-        val search = FakeSearch()
-        search.pages += listOf(track("1", "歌一"), track("2", "歌二"), track("3", "歌三"))
+    fun play_at_enqueues_full_library_from_index() {
+        val browse = FakeBrowse()
+        browse.pages += listOf(track("1", "库一"), track("2", "库二"))
+        browse.pages += listOf(track("3", "库三"), track("4", "库四"))
+        browse.pages += emptyList<SourceTrack>()
         val played = mutableListOf<Pair<List<SourceTrack>, Int>>()
-        val model = modelOf(search) { tracks, index -> played += tracks to index }
+        val model = modelOf(browse) { tracks, index -> played += tracks to index }
 
-        model.setQuery("q")
-        model.search()
-        awaitFlag { !model.state.value.searching }
         model.playAt(1)
 
         assertEquals(1, played.size)
-        assertEquals(3, played[0].first.size) // 整页入队
-        assertEquals(1, played[0].second) // 从点击行起播
+        assertEquals(4, played[0].first.size) // 全库入队(修复:不再只是已加载分页)
+        assertEquals(1, played[0].second)
+    }
+
+    @Test
+    fun play_at_in_filtered_results_enqueues_filtered_subset() {
+        val browse = FakeBrowse()
+        browse.pages += listOf(track("1", "晴天"), track("2", "七里香"), track("3", "晴天 Remix"))
+        browse.pages += emptyList<SourceTrack>()
+        val played = mutableListOf<Pair<List<SourceTrack>, Int>>()
+        val model = modelOf(browse) { tracks, index -> played += tracks to index }
+
+        model.setQuery("晴天")
+        model.playAt(0)
+
+        assertEquals(1, played.size)
+        assertEquals(2, played[0].first.size) // 过滤子集入队(所见即所得)
+        assertEquals(0, played[0].second)
     }
 
     @Test
     fun play_at_out_of_range_is_no_op() {
-        val search = FakeSearch()
-        search.pages += listOf(track("1", "歌一"))
+        val browse = FakeBrowse()
+        browse.pages += listOf(track("1", "库一"))
         val played = mutableListOf<Pair<List<SourceTrack>, Int>>()
-        val model = modelOf(search) { tracks, index -> played += tracks to index }
+        val model = modelOf(browse) { tracks, index -> played += tracks to index }
 
-        model.setQuery("q")
-        model.search()
-        awaitFlag { !model.state.value.searching }
         model.playAt(5)
 
         assertTrue(played.isEmpty())
-    }
-
-    // ---- 浏览模式(内容先行,2026-12-30 三轮评审) ----
-
-    @Test
-    fun init_auto_browses_library_first_page() {
-        val browse = FakeBrowse()
-        browse.pages += listOf(track("1", "库一"), track("2", "库二"))
-        val model = modelOf(FakeSearch(), browse)
-
-        awaitFlag { !model.state.value.searching }
-
-        assertTrue(model.state.value.browsing)
-        assertEquals(listOf(track("1", "库一"), track("2", "库二")), model.state.value.results)
-        assertTrue(model.state.value.canLoadMore)
-        assertEquals(listOf(0), browse.requested)
-        assertNull(model.state.value.errorMessage)
-    }
-
-    @Test
-    fun browse_load_more_appends_and_advances_page() {
-        val browse = FakeBrowse()
-        browse.pages += listOf(track("1", "库一"))
-        browse.pages += listOf(track("2", "库二"))
-        val model = modelOf(FakeSearch(), browse)
-
-        awaitFlag { !model.state.value.searching } // init page 0
-        model.loadMore()
-        awaitFlag { !model.state.value.searching } // page 1
-
-        assertEquals(
-            listOf(track("1", "库一"), track("2", "库二")),
-            model.state.value.results,
-        )
-        assertEquals(listOf(0, 1), browse.requested)
-    }
-
-    @Test
-    fun clearing_query_returns_to_browse_list() {
-        val search = FakeSearch()
-        search.pages += listOf(track("1", "搜一"))
-        val browse = FakeBrowse()
-        browse.pages += listOf(track("1", "库一"))
-        val model = modelOf(search, browse)
-
-        model.setQuery("q")
-        model.search()
-        awaitFlag { !model.state.value.searching }
-        assertFalse(model.state.value.browsing)
-        assertEquals(listOf(track("1", "搜一")), model.state.value.results)
-
-        model.setQuery("") // 清空 → 自动回全库
-        awaitFlag { !model.state.value.searching }
-        assertTrue(model.state.value.browsing)
-        assertEquals(listOf(track("1", "库一")), model.state.value.results)
-        // init 浏览 page 0 + 清空回浏览重拉 page 0
-        assertEquals(listOf(0, 0), browse.requested)
-    }
-
-    @Test
-    fun browse_failure_keeps_browsing_mode_then_retry_succeeds() {
-        var fail = true
-        val model = OnlineViewModel(
-            searchPage = { _, _ -> emptyList() },
-            browsePage = { _ ->
-                if (fail) throw IllegalStateException("音乐服务器连接失败") else listOf(track("1", "库一"))
-            },
-            playSource = { _, _ -> },
-            isConfigured = true,
-        )
-
-        awaitFlag { !model.state.value.searching }
-        // 失败态:browsing 保持 true(UI 据此显示 [重试]);游标未推进
-        assertTrue(model.state.value.browsing)
-        assertEquals("音乐服务器暂不可用,请稍后再试", model.state.value.errorMessage)
-
-        fail = false
-        model.browse() // [重试] → 重拉 page 0
-        awaitFlag { !model.state.value.searching }
-        assertEquals(listOf(track("1", "库一")), model.state.value.results)
-        assertNull(model.state.value.errorMessage)
-    }
-
-    @Test
-    fun play_at_enqueues_current_browse_list() {
-        val browse = FakeBrowse()
-        browse.pages += listOf(track("1", "库一"), track("2", "库二"), track("3", "库三"))
-        val played = mutableListOf<Pair<List<SourceTrack>, Int>>()
-        val model = modelOf(FakeSearch(), browse) { tracks, index -> played += tracks to index }
-
-        awaitFlag { !model.state.value.searching }
-        model.playAt(1)
-
-        assertEquals(1, played.size)
-        assertEquals(3, played[0].first.size) // 整页(浏览列表)入队
-        assertEquals(1, played[0].second)
     }
 
     // ---------- 下载(2026-12-30 F1,ticker 真时钟轮询) ----------
@@ -419,8 +340,8 @@ class OnlineViewModelTest {
         val browse = FakeBrowse()
         browse.pages += listOf(track("42", "歌一"))
         val downloads = FakeDownloads()
-        val model = modelOf(FakeSearch(), browse, downloads = downloads)
-        awaitFlag { model.state.value.results.isNotEmpty() } // init 浏览落定,行就位
+        val model = modelOf(browse, downloads = downloads)
+        awaitFlag { model.state.value.results.isNotEmpty() } // init 拉取落定,行就位
         return model to downloads
     }
 
@@ -513,7 +434,7 @@ class OnlineViewModelTest {
         downloads.downloadedKeysNow.add("42")
         val browse = FakeBrowse()
         browse.pages += listOf(track("42", "歌一"))
-        val model = modelOf(FakeSearch(), browse, downloads = downloads)
+        val model = modelOf(browse, downloads = downloads)
         awaitFlag { "42" in model.state.value.downloadedKeys } // init 装载落定
         return model
     }
