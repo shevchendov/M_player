@@ -24,6 +24,18 @@ class SubsonicRepository(private val client: SubsonicClient) {
     suspend fun albumSongs(albumId: String): List<SourceTrack> =
         client.getAlbum(albumId).songs.map { toSourceTrack(it) }
 
+    /**
+     * 每日推荐曲目(2026-12-31 设计定稿):getPlaylists 按名找「每日推荐」→ getPlaylist 拉曲目。
+     * 歌单由笔记本流水线每日覆盖写;app 是哑终端——找不到歌单/歌单为空返回空表
+     * (上层按「今日还没生成」空态处理),算法升级 app 零改动。
+     * [DailyFeed.changedIso] = 歌单最后修改时间(复审 P1:头部据此区分「今天/昨日·生成中」)。
+     */
+    suspend fun dailyRecommend(): DailyFeed {
+        val pl = client.getPlaylists().firstOrNull { it.name == DAILY_PLAYLIST_NAME } ?: return DailyFeed(emptyList(), null)
+        val songs = client.getPlaylist(pl.id).map { toSourceTrack(it) }
+        return DailyFeed(tracks = songs, changedIso = pl.changed)
+    }
+
     // 库内搜索已移除(2026-12-30 全量列表改版):全库在 VM 内存过滤,服务端 search3
     // 仅余 browseAllSongs 通道(空查询=全量歌曲分页,测试覆盖同端点解析)。
 
@@ -70,5 +82,8 @@ class SubsonicRepository(private val client: SubsonicClient) {
          * 非 Navidrome 后端若不支持大 songCount 同样优雅降级(返回多少收多少,多几个往返不破功能)。
          */
         const val BROWSE_PAGE_SIZE = 500
+
+        /** 每日推荐歌单名(与笔记本流水线 daily_pipeline.py 的 PLAYLIST_NAME 约定同步,勿单改一侧)。 */
+        const val DAILY_PLAYLIST_NAME = "每日推荐"
     }
 }

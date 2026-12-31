@@ -12,3 +12,4 @@ build/
 /keystore/
 /local.properties
 /backup/
+__pycache__/

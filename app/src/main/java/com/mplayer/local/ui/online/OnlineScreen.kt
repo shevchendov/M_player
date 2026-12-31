@@ -1,4 +1,4 @@
-package com.mplayer.local.ui.online
+﻿package com.mplayer.local.ui.online
 
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
@@ -207,7 +207,7 @@ fun OnlinePane(
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun OnlineTrackRow(
+internal fun OnlineTrackRow(
     index: Int,
     track: SourceTrack,
     revealed: Boolean,
@@ -257,7 +257,7 @@ private fun OnlineTrackRow(
  * 默认 → [↓] 发起(S2 原音质)。
  */
 @Composable
-private fun DownloadAction(
+internal fun DownloadAction(
     downloadUi: DownloadUi?,
     downloaded: Boolean,
     onDownload: () -> Unit,
@@ -288,7 +288,7 @@ private fun DownloadAction(
 
 /** 行内容主体(序号 + 标题/艺术家),普通/长按两形态复用;RowScope 内调用。 */
 @Composable
-private fun RowScope.OnlineTrackRowContent(index: Int, track: SourceTrack) {
+internal fun RowScope.OnlineTrackRowContent(index: Int, track: SourceTrack) {
     val c = MplayerTheme.colors
     Text(
         "%02d".format(index + 1),
@@ -303,7 +303,7 @@ private fun RowScope.OnlineTrackRowContent(index: Int, track: SourceTrack) {
 }
 
 @Composable
-private fun PaneMessage(message: String, sub: String? = null) {
+internal fun PaneMessage(message: String, sub: String? = null) {
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Text(text = message, style = MplayerType.sectionTab, color = MplayerTheme.colors.inkDim)

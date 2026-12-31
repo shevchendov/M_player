@@ -103,6 +103,37 @@ class SubsonicClient(
         return parseSong(songObj) ?: throw SourceException("歌曲数据缺失")
     }
 
+    /** 服务器歌单列表(getPlaylists;每日推荐通道,2026-12-31)。 */
+    suspend fun getPlaylists(): List<SubsonicPlaylist> {
+        val sub = get("getPlaylists", "")
+        return sub.obj("playlists")?.array("playlist")
+            .orEmpty()
+            .mapNotNull { e -> (e as? JsonObject)?.let(::parsePlaylist) }
+    }
+
+    /**
+     * 歌单内曲目(getPlaylist):Subsonic 规范用 entry 元素,部分实现用 song——
+     * 两者结构同 song,双形态宽容解析(Navidrome 实测为 entry)。
+     */
+    suspend fun getPlaylist(id: String): List<SubsonicSong> {
+        val sub = get("getPlaylist", "id=${urlEncode(id)}")
+        val pl = sub.obj("playlist") ?: throw SourceException("歌单数据缺失")
+        return (pl.array("entry") ?: pl.array("song"))
+            .orEmpty()
+            .mapNotNull { e -> (e as? JsonObject)?.let(::parseSong) }
+    }
+
+    private fun parsePlaylist(o: JsonObject): SubsonicPlaylist? {
+        val id = o.str("id") ?: return null
+        val name = o.str("name") ?: return null
+        return SubsonicPlaylist(
+            id = id,
+            name = name,
+            songCount = o.str("songCount")?.toIntOrNull() ?: 0,
+            changed = o.str("changed"),
+        )
+    }
+
     /**
      * 歌词获取(两形态归一,设计 §十一 R8 前置实查 2026-12-30):
      * 1) OpenSubsonic getLyricsBySongId(songId 直查;有 structuredLyrics 即用,可带时间轴);
