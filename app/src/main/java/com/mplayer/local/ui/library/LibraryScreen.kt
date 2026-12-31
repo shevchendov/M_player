@@ -65,6 +65,8 @@ import com.mplayer.local.ui.components.TapText
 import com.mplayer.local.ui.components.MplayerTextField
 import com.mplayer.local.ui.components.TrackRow
 import com.mplayer.local.ui.online.OnlinePane
+import com.mplayer.local.ui.online.DailyPane
+import com.mplayer.local.ui.online.DailyViewModel
 import com.mplayer.local.ui.online.OnlineViewModel
 import com.mplayer.local.ui.playlist.PlaylistPickerSheet
 import com.mplayer.local.ui.playlist.PlaylistsScreen
@@ -100,13 +102,18 @@ private fun hasNotificationPermission(context: android.content.Context): Boolean
 /** 顶栏 Tab(M2 全部启用;M3 Task 8「在线」接线启用)。 */
 private data class LibraryTab(val label: String, val mode: Mode?, val enabled: Boolean)
 
+/** 「每日推荐」Tab 下标(2026-12-31 v0.8.0:第 1 位 + 默认落它,三轮评审定稿)。 */
+private const val TAB_DAILY = 0
+
 /** 「歌单」Tab 下标(TABS 中的固定位置;渲染 PlaylistsPane)。 */
-private const val TAB_PLAYLISTS = 1
+private const val TAB_PLAYLISTS = 2
 
 /** 「乐库」Tab 下标(2026-12-31 改版:原「在线」改名「乐库」,渲染 OnlinePane = 服务器全量列表)。 */
-private const val TAB_ONLINE = 2
+private const val TAB_ONLINE = 3
 
 private val TABS = listOf(
+    // 「每日推荐」(2026-12-31 v0.8.0):服务器歌单「每日推荐」= 当天 30 首,app 哑终端(算法全在服务器)。
+    LibraryTab("每日推荐", null, true),
     // 「本地音乐」(2026-12-31 改版,原「乐库」改名):本地 MediaStore 音频 + 服务器已下载
     // (下载落盘 Music/M_PLAYER → MediaStore → 扫描自动入库,两类来源天然同列)。
     LibraryTab("本地音乐", Mode.Flat, true),
@@ -155,6 +162,25 @@ fun LibraryScreen(
                 LibraryRepository(ServiceLocator.database(appContext).trackDao())
                     .refreshLibrary(appContext)
             },
+        )
+    })
+    // 每日推荐 Tab VM(2026-12-31 v0.8.0):单请求拉服务器歌单「每日推荐」,下载通道同款注入
+    val dailyModel: DailyViewModel = viewModel(initializer = {
+        val appContext = context.applicationContext
+        val downloader = ServiceLocator.trackDownloader(appContext)
+        DailyViewModel(
+            fetchDaily = {
+                ServiceLocator.subsonicRepository(appContext).dailyRecommend()
+            },
+            playSource = onPlaySource,
+            downloadFn = { track ->
+                val repo = ServiceLocator.subsonicRepository(appContext)
+                downloader.download(track.trackId, track, repo.streamUrlOriginal(track.trackId))
+            },
+            snapshotFn = downloader::snapshot,
+            downloadedKeysFn = downloader::downloadedKeys,
+            cancelDownloadFn = downloader::cancel,
+            deleteDownloadedFn = downloader::deleteDownloaded,
         )
     })
     // 在线 Tab VM(v0.5.0 Subsonic):搜索/浏览走 ServiceLocator 单例,播放入队经 onPlaySource
@@ -321,7 +347,14 @@ fun LibraryScreen(
                 }
                 HorizontalRule()
 
-                if (nav.selectedTab == TAB_PLAYLISTS) {
+                if (nav.selectedTab == TAB_DAILY) {
+                    // 「每日推荐」Tab(2026-12-31 v0.8.0):服务器歌单「每日推荐」= 当天 30 首
+                    DailyPane(
+                        model = dailyModel,
+                        onOpenSettings = onOpenSettings,
+                        onAddToPlaylist = { onAddOnlineToPlaylist?.invoke(it) },
+                    )
+                } else if (nav.selectedTab == TAB_PLAYLISTS) {
                     // 「列表」Tab:播放列表管理(spec F2)
                     if (playlistsModel != null) {
                         PlaylistsScreen(model = playlistsModel, onOpenPlaylist = onOpenPlaylist)

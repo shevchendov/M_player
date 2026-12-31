@@ -1,5 +1,7 @@
 package com.mplayer.local.data.subsonic
 
+import com.mplayer.local.data.source.SourceTrack
+
 /** Subsonic song 条目(client 解析产物,Repository 归一为 SourceTrack)。 */
 data class SubsonicSong(
     val id: String,
@@ -24,6 +26,23 @@ data class SubsonicAlbum(
 data class SubsonicAlbumDetail(
     val album: SubsonicAlbum,
     val songs: List<SubsonicSong>,
+)
+
+/**
+ * 服务器歌单摘要(getPlaylists;每日推荐 2026-12-31 设计定稿)。
+ * [changed] = 歌单最后修改时间(ISO,复审 P1:app 端凭此区分「今天的清单/昨日清单·生成中」)。
+ */
+data class SubsonicPlaylist(
+    val id: String,
+    val name: String,
+    val songCount: Int = 0,
+    val changed: String? = null,
+)
+
+/** 每日推荐拉取产物:曲目 + 歌单 changed 时间(头部日期展示用)。 */
+data class DailyFeed(
+    val tracks: List<SourceTrack>,
+    val changedIso: String?,
 )
 
 /**

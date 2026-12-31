@@ -31,8 +31,9 @@ sealed interface Mode {
 
 /** 库内子级导航状态(终审 I3:随 VM 存活,旋转/进出播放页不丢)。 */
 data class LibraryUiNav(
-    // 默认落「乐库」Tab(2026-12-31 改版,TAB_ONLINE=2):服务器曲库是主内容源,开 app 直达。
-    val selectedTab: Int = 2,
+    // 默认落「每日推荐」Tab(2026-12-31 v0.8.0,TAB_DAILY=0):每天打开第一眼 = 今天的新歌
+    // (三轮评审定稿;v0.7.0 的「默认落乐库」由此演进)。
+    val selectedTab: Int = 0,
     val showSearch: Boolean = false,
     val selectedGroup: String? = null,
     val filterPlaylistId: Long? = null, // 乐库歌单筛选(2026-12-07,R3:浏览态随 VM 存活,与选区相反)
