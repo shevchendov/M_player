@@ -58,7 +58,7 @@ data class OnlineUiState(
  * - 依赖全部以 lambda 注入:UI 线程只读写状态,网络在 IO 协程(transport 阻塞 I/O)。
  */
 class OnlineViewModel(
-    /** 全库浏览注入点(页从 0 起,每页 20);生产 = SubsonicRepository.browseAllSongs。 */
+    /** 全库浏览注入点(批从 0 起,单批 BROWSE_PAGE_SIZE=500;生产 = SubsonicRepository.browseAllSongs)。 */
     private val browsePage: suspend (page: Int) -> List<SourceTrack>,
     private val playSource: (List<SourceTrack>, Int) -> Unit,
     /** 配置态注入(测试决定论:单测显式传,不依赖构建期真值);生产默认读生成常量。 */

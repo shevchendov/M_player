@@ -152,7 +152,7 @@ fun LibraryScreen(
         val appContext = context.applicationContext
         val downloader = ServiceLocator.trackDownloader(appContext)
         OnlineViewModel(
-            // 全库浏览(2026-12-30 全量列表:VM 内分页循环到空页;SubsonicRepository.BROWSE_PAGE_SIZE)
+            // 全库浏览(2026-12-31 单批拉取:VM 内循环拉到空页;SubsonicRepository.BROWSE_PAGE_SIZE=500)
             browsePage = { page ->
                 val size = SubsonicRepository.BROWSE_PAGE_SIZE
                 ServiceLocator.subsonicRepository(appContext).browseAllSongs(size, page * size)

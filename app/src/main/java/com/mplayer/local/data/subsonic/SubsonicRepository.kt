@@ -63,7 +63,12 @@ class SubsonicRepository(private val client: SubsonicClient) {
     }
 
     companion object {
-        /** 全库浏览分页(2026-12-30 全量列表改版:VM 内分页循环拉到空页,一次装满全库)。 */
-        const val BROWSE_PAGE_SIZE = 20
+        /**
+         * 全库浏览单批拉取量(2026-12-31 技术评审定版):500 = Navidrome search3 实测
+         * 一次返回 258 首/137ms(内网);此前 20/页 × 13 页串行 RTT 累积是首屏 5-6 秒元凶。
+         * 单请求 ~110KB(gzip 后更小),READ_TIMEOUT 10s 余量充足;库超 500 由 VM 循环续页兜底,
+         * 非 Navidrome 后端若不支持大 songCount 同样优雅降级(返回多少收多少,多几个往返不破功能)。
+         */
+        const val BROWSE_PAGE_SIZE = 500
     }
 }
