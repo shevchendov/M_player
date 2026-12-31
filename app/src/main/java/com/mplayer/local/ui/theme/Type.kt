@@ -31,13 +31,15 @@ object MplayerType {
         fontSize = 15.sp,
     )
 
+    // trackMeta/time 13sp(2026-12-31 触控与可读性整改):12sp 二级文字偏小,
+    // 全局升 13sp(业界二级 meta 12-14sp 中值);与 trackTitle 15sp 层级差保持。
     val trackMeta = TextStyle(
         fontFamily = monospace,
-        fontSize = 12.sp,
+        fontSize = 13.sp,
     )
 
     val time = TextStyle(
         fontFamily = monospace,
-        fontSize = 12.sp,
+        fontSize = 13.sp,
     )
 }

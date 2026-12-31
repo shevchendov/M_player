@@ -400,7 +400,8 @@ private fun AddSongsEntry(onClick: () -> Unit) {
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
             ) { onClick() }
-            .padding(horizontal = 16.dp, vertical = 12.dp),
+            // vertical 14dp(2026-12-31 触控整改):热区 ≈49dp 达 48dp 移动端标准(原 12dp ≈45dp 临界)
+            .padding(horizontal = 16.dp, vertical = 14.dp),
     ) {
         Text(
             text = "[+ 添加歌曲]",

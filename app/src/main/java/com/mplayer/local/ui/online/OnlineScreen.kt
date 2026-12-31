@@ -121,7 +121,7 @@ fun OnlinePane(
                     value = state.query,
                     onValueChange = model::setQuery,
                     placeholder = {
-                        Text(text = "搜索在线音乐", style = MplayerType.sectionTab, color = c.inkDim)
+                        Text(text = "搜索乐库", style = MplayerType.sectionTab, color = c.inkDim)
                     },
                     modifier = Modifier.weight(1f),
                 )

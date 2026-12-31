@@ -38,6 +38,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
@@ -47,7 +48,6 @@ import androidx.core.net.toUri
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.mplayer.local.ServiceLocator
-import com.mplayer.local.data.db.GroupBy
 import com.mplayer.local.data.db.TrackEntity
 import com.mplayer.local.data.db.PlaylistWithCount
 import com.mplayer.local.data.scanner.LibraryRepository
@@ -101,21 +101,32 @@ private fun hasNotificationPermission(context: android.content.Context): Boolean
 private data class LibraryTab(val label: String, val mode: Mode?, val enabled: Boolean)
 
 /** 「歌单」Tab 下标(TABS 中的固定位置;渲染 PlaylistsPane)。 */
-private const val TAB_PLAYLISTS = 4
+private const val TAB_PLAYLISTS = 1
 
-/** 「在线」Tab 下标(TABS 中的固定位置;渲染 OnlinePane)。 */
-private const val TAB_ONLINE = 5
+/** 「乐库」Tab 下标(2026-12-31 改版:原「在线」改名「乐库」,渲染 OnlinePane = 服务器全量列表)。 */
+private const val TAB_ONLINE = 2
 
 private val TABS = listOf(
-    LibraryTab("乐库", Mode.Flat, true),
-    LibraryTab("歌手", Mode.Grouped(GroupBy.ARTIST), true),
-    LibraryTab("专辑", Mode.Grouped(GroupBy.ALBUM), true),
-    LibraryTab("文件夹", Mode.Grouped(GroupBy.FOLDER), true),
+    // 「本地音乐」(2026-12-31 改版,原「乐库」改名):本地 MediaStore 音频 + 服务器已下载
+    // (下载落盘 Music/M_PLAYER → MediaStore → 扫描自动入库,两类来源天然同列)。
+    LibraryTab("本地音乐", Mode.Flat, true),
     LibraryTab("歌单", null, true), // 2026-12-07:「列表」改名「歌单」
-    LibraryTab("在线", null, true),
+    // 「乐库」(2026-12-31 改版,原「在线」改名):服务器曲库全量列表。
+    LibraryTab("乐库", null, true),
+    // 歌手/专辑/文件夹三 Tab 2026-12-31 应用户要求隐藏(移出 TABS ≠ 删除:
+    // Mode.Grouped/GroupBy 与二级页代码全保留,恢复 = 此处加回一行 + 下标常量顺延)。
 )
 
 private fun modeForTab(index: Int): Mode = TABS[index].mode ?: Mode.Flat
+
+/**
+ * 已下载副本识别(2026-12-31 改版):服务器下载落盘 Music/M_PLAYER(TrackDownloader.RELATIVE_DIR),
+ * 经 MediaStore 扫描入库后以绝对路径识别。UI 层判断不动数据层——
+ * 架构评审:SourceTag.DOWNLOADED 语义化(扫描按路径打标+对账适配)留作演进,调用点届时零改动。
+ * 带尾斜杠匹配,Music/M_PLAYER2 等相邻目录不误伤;dataPath 缺席(理论上不发生)容错为 false。
+ */
+private val TrackEntity.isDownloadedCopy: Boolean
+    get() = dataPath?.contains("/Music/M_PLAYER/") == true
 
 /** 曲库主页(设计草图①;M2 三视图 + 搜索,spec F1)。迷你条已上移 MainActivity(全局覆盖)。 */
 @Composable
@@ -233,7 +244,9 @@ fun LibraryScreen(
     }
     Box(Modifier.fillMaxSize().background(c.paper)) {
         Column(Modifier.fillMaxSize()) {
-            // 顶栏:M_PLAYER + 搜索入口(极客风,设计草图①)
+            // 顶栏:M_PLAYER(极客风,设计草图①)。搜索/设置图标 2026-12-31 应用户要求隐藏——
+            // SearchPane 渲染分支与 onOpenSettings 链路全保留,恢复 = 此处加回 TapText;
+            // 设置页现为纯展示(关于/说明,零可操作项),乐库 Tab 有独立搜索框不受影响。
             Row(
                 Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -243,21 +256,6 @@ fun LibraryScreen(
                     style = MplayerType.screenTitle,
                     color = c.ink,
                     modifier = Modifier.weight(1f),
-                )
-                // 搜索入口:22sp 字形 + 48dp 热区(真机反馈:原 18sp 贴状态栏且难点)
-                TapText(
-                    text = "⌕",
-                    style = MplayerType.screenTitle.copy(fontSize = 22.sp),
-                    color = c.ink,
-                    onClick = model::openSearch,
-                )
-                // 设置入口:22sp 字形 + 48dp 热区,顶栏最右(M3 Task 7;Tab 行不占位)
-                // 齿轮 U+2699 存在 emoji 呈现变体,追加 \uFE0E 强制文本样式(真机 emoji 劫持风险,双保险)
-                TapText(
-                    text = "⚙\uFE0E",
-                    style = MplayerType.screenTitle.copy(fontSize = 22.sp),
-                    color = c.ink,
-                    onClick = onOpenSettings,
                 )
             }
             HorizontalRule()
@@ -296,6 +294,8 @@ fun LibraryScreen(
                 )
             } else {
             // Tab 行(下划线式选中态,设计 §6);横向可滚动防窄屏/大字体溢出(终审 M9)
+            // 2026-12-31 触控整改(三轮评审定版):裸 Text(热区仅 ~20dp)→ TapText(48dp 保底)+
+            // 17sp 大字号+激活态加粗(激活/非激活双样式分支,局部 copy 不动全局 sectionTab)
                 Row(
                     Modifier
                         .fillMaxWidth()
@@ -304,16 +304,18 @@ fun LibraryScreen(
                 ) {
                     TABS.forEachIndexed { i, tab ->
                         val active = i == nav.selectedTab
-                        Text(
+                        val tabStyle = if (active) MplayerType.sectionTab.copy(fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                        else MplayerType.sectionTab.copy(fontSize = 17.sp)
+                        TapText(
                             text = if (active) "[${tab.label}]" else tab.label,
-                            style = MplayerType.sectionTab,
+                            style = tabStyle,
                             color = if (active) c.ink else c.inkDim,
-                            modifier = Modifier
-                                .padding(end = 16.dp)
-                                .clickable(enabled = tab.enabled) {
-                                    model.setTab(i)
-                                    model.setMode(modeForTab(i))
-                                },
+                            enabled = tab.enabled,
+                            onClick = {
+                                model.setTab(i)
+                                model.setMode(modeForTab(i))
+                            },
+                            modifier = Modifier.padding(end = 16.dp),
                         )
                     }
                 }
@@ -755,6 +757,7 @@ private fun LibrarySongList(
                         },
                         isCurrent = playback.isCurrentTrack(track.sourceUri),
                         currentPaused = !playback.isPlaying,
+                        downloadedBadge = track.isDownloadedCopy,
                     )
                     HorizontalRule()
                 }

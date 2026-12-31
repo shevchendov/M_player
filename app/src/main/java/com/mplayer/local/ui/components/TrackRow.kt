@@ -156,6 +156,9 @@ fun TrackRow(
     selectMode: Boolean = false,
     selected: Boolean = false,
     onToggleSelect: (() -> Unit)? = null,
+    /** 「已下载」弱化角标(2026-12-31 改版):本地音乐列表中服务器下载副本的来源标记;
+     *  默认 false 零变化(歌单详情/其他共用处不显示)。 */
+    downloadedBadge: Boolean = false,
 ) {
     val c = MplayerTheme.colors
     // 选区模式(歌单批量 2026-12-07):点行=勾/取消(onToggleSelect 缺省时退回 onClick 防御),
@@ -174,7 +177,7 @@ fun TrackRow(
                 SelectBox(selected = selected)
                 Spacer(Modifier.width(8.dp))
             }
-            TrackRowContent(index, track, trailing, isCurrent, currentPaused)
+            TrackRowContent(index, track, trailing, isCurrent, currentPaused, downloadedBadge)
         }
     } else {
         // 具名局部值收口可空回调(Kotlin 智能转换限制 Ruling),再构造 actions 破坏类居尾
@@ -192,7 +195,7 @@ fun TrackRow(
                     .padding(horizontal = 12.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                TrackRowContent(index, track, trailing, isCurrent, currentPaused)
+                TrackRowContent(index, track, trailing, isCurrent, currentPaused, downloadedBadge)
             }
         }
     }
@@ -218,6 +221,7 @@ private fun RowScope.TrackRowContent(
     trailing: (@Composable () -> Unit)?,
     isCurrent: Boolean = false,
     currentPaused: Boolean = false,
+    downloadedBadge: Boolean = false,
 ) {
     val c = MplayerTheme.colors
     Text(
@@ -228,12 +232,25 @@ private fun RowScope.TrackRowContent(
         modifier = Modifier.width(28.dp),
     )
     Column(Modifier.weight(1f)) {
-        Text(
-            track.title,
-            style = if (isCurrent) MplayerType.trackTitle.copy(fontWeight = FontWeight.Bold) else MplayerType.trackTitle,
-            color = c.ink,
-            maxLines = 1,
-        )
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                track.title,
+                style = if (isCurrent) MplayerType.trackTitle.copy(fontWeight = FontWeight.Bold) else MplayerType.trackTitle,
+                color = c.ink,
+                maxLines = 1,
+                // fill=false:标题短时角标紧跟标题,标题长时截断让位,角标恒可见
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            if (downloadedBadge) {
+                Text(
+                    "已下载",
+                    style = MplayerType.trackMeta,
+                    color = c.inkDim,
+                    maxLines = 1,
+                    modifier = Modifier.padding(start = 6.dp),
+                )
+            }
+        }
         Text(track.artist ?: "—", style = MplayerType.trackMeta, color = c.inkDim, maxLines = 1)
     }
     Text(formatTime(track.durationMs), style = MplayerType.time, color = c.inkDim)
