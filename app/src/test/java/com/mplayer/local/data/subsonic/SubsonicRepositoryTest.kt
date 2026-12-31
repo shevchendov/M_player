@@ -70,27 +70,6 @@ class SubsonicRepositoryTest {
     }
 
     @Test
-    fun search_uses_page_offset() = runTest {
-        val (server, requests) = startServer(
-            mapOf(
-                "search3" to """{"subsonic-response":{"status":"ok","searchResult3":{"song":[]}}}""",
-            ),
-        )
-        try {
-            val tracks = repoOf(server).search("love", page = 2)
-            assertTrue(tracks.isEmpty())
-            val q = requests.first().substringAfter('?').split('&')
-                .associate { it.substringBefore('=') to it.substringAfter('=') }
-            assertEquals("love", q["query"])
-            assertEquals("50", q["songCount"])
-            // page=2 → offset=100
-            assertEquals("100", q["songOffset"])
-        } finally {
-            server.stop(0)
-        }
-    }
-
-    @Test
     fun album_songs_map_to_source_track() = runTest {
         val (server, _) = startServer(
             mapOf(

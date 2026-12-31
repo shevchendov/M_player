@@ -26,20 +26,18 @@ import kotlin.coroutines.CoroutineContext
 data class DownloadUi(val percent: Int)
 
 /**
- * 在线 Tab UI 状态(v0.5.0 Subsonic):
- * - [browsing] 列表模式:true=全库浏览(首屏自动加载,修订 2026-12-30 内容先行)/false=搜索结果;
- * - [results] 当前累积结果(两模式共用列表);[canLoadMore] 末页判定(空页 = 尽头);
- * - [errorMessage] 中文错误(加载失败/搜索失败/未配置),UI 一行文本展示;
+ * 在线 Tab UI 状态(2026-12-30 全量列表改版):
+ * - [query] 搜索框文本;[results] 显示列表(query 空 = 全库快照,非空 = 内存过滤子集);
+ * - [loading] 全库拉取中(分页循环到空页;单请求语义上仍是循环分页,失败可部分展示);
+ * - [errorMessage] 中文错误(加载失败/未配置),UI 一行文本展示 + [重试];
  * - [downloadItems] 在途下载条目(key = songId → 百分比,行尾多态按钮);
  * - [downloadedKeys] 已下载登记键(行尾「✓」+防重复守卫);
  * - [toast] 单次提示(下载完成/失败/删除结果),UI 消费后 [OnlineViewModel.consumeToast] 清空。
  */
 data class OnlineUiState(
     val query: String = "",
-    val searching: Boolean = false,
-    val browsing: Boolean = true,
+    val loading: Boolean = false,
     val results: List<SourceTrack> = emptyList(),
-    val canLoadMore: Boolean = false,
     val errorMessage: String? = null,
     val downloadItems: Map<String, DownloadUi> = emptyMap(),
     val downloadedKeys: Set<String> = emptySet(),
@@ -47,21 +45,19 @@ data class OnlineUiState(
 )
 
 /**
- * 在线 Tab VM(v0.5.0 Subsonic,零设置 §八):
+ * 在线 Tab VM(v0.5.0 Subsonic,零设置 §八;2026-12-30 全量列表改版):
  * - 唯一音源 = 构建期内置 Subsonic 服务器(账密不进 UI,无源选择/无配置页);
- * - **内容先行**:configured 时 init 自动拉全库第一页(browsePage 注入,20 首/页),
- *   列表直出可点播;搜索框保留,清空自动回全库(产品拍板 2026-12-30,三轮评审通过);
- * - 分页:[loadMore] 按模式取下一页**追加**(browse/search 单游标共用,模式切换归零);
- *   失败 errorMessage 中文分类(服务器不可达/账号过期),未配置不触网;
- * - 播放:[playAt] 当前列表整页入队从 index 起播(onPlaySource 通道);
- * - 下载(2026-12-30,参考旧版):[downloadAt] 发起原音质下载(引擎串行队列),
- *   进度 ticker 每 500ms 从引擎快照合流(downloadItems/downloadedKeys/toast);
- *   下载中点按钮 = 取消(S1);已下载行长按删除;
+ * - **全量列表**:configured 时 init 拉全库(分页循环到空页,注入契约不变),
+ *   所见即全库 —— 播放队列 = 显示列表 = 全库,随机/顺序模式天然覆盖全部曲目
+ *   (修复分页时代「播放模式只覆盖已加载前 20 首」的缺陷);
+ * - **搜索本地化**:setQuery 同步过滤 [allTracks](title/artist/album 忽略大小写),
+ *   零请求即时响应;清空即回全库;过滤态点播 = 过滤子集入队(所见即所得);
+ * - 播放:[playAt] 显示列表整表入队从 index 起播(onPlaySource 通道);
+ * - 下载:[downloadAt] 发起原音质下载(引擎串行队列),进度 ticker 每 500ms
+ *   从引擎快照合流;下载中点按钮 = 取消(S1);已下载行长按删除;
  * - 依赖全部以 lambda 注入:UI 线程只读写状态,网络在 IO 协程(transport 阻塞 I/O)。
  */
 class OnlineViewModel(
-    /** 库内搜索注入点(页从 0 起);生产 = SubsonicRepository.search。 */
-    private val searchPage: suspend (query: String, page: Int) -> List<SourceTrack>,
     /** 全库浏览注入点(页从 0 起,每页 20);生产 = SubsonicRepository.browseAllSongs。 */
     private val browsePage: suspend (page: Int) -> List<SourceTrack>,
     private val playSource: (List<SourceTrack>, Int) -> Unit,
@@ -92,12 +88,21 @@ class OnlineViewModel(
     val configured: Boolean
         get() = isConfigured
 
-    /** 下一页游标(browse/search 两模式共用,模式切换时归零;成功后推进,失败不变重试同页)。 */
-    private var nextPage = 0
+    /** 全库快照(内存):loadAll 定稿;setQuery 只读过滤。列表整体替换,volatile 引用即一致。 */
+    @Volatile
+    private var allTracks: List<SourceTrack> = emptyList()
+
+    /** 防并发重拉标志(loadAll 重入闸;UI 线程与重试入口两侧触发)。 */
+    @Volatile
+    private var loadingNow = false
+
+    /** 全库完整装载标志:true 后 browse() no-op(无重拉入口);部分失败置 false 保 [重试] 可用。 */
+    @Volatile
+    private var loaded = false
 
     init {
-        // 内容先行:进 Tab 即见全库(Tab 切换不重建 VM,列表驻留 state 零重拉)
-        if (configured) browse()
+        // 内容先行:进 Tab 即见全库(Tab 切换不重建 VM,列表驻留内存零重拉)
+        if (configured) loadAll()
         // 已下载登记装载(登记表为 JSON 文件读,IO;失败 fail-soft = 空集可重下)
         viewModelScope.launch {
             val keys = withContext(Dispatchers.IO) { downloadedKeysFn() }
@@ -106,86 +111,78 @@ class OnlineViewModel(
     }
 
     fun setQuery(q: String) {
-        _state.update { it.copy(query = q) }
-        // 清空搜索 → 自动回全库(产品拍板;searching 中不切换,fetch 完成后自愈)
-        if (q.isBlank() && !_state.value.browsing) browse()
+        _state.update { it.copy(query = q, results = filterAll(q)) }
     }
 
-    /** 全库浏览(page 0):搜索中 no-op;已在浏览且有数据时幂等跳过(防重复触发)。 */
+    /** 拉全库(浏览/重试入口):拉取中或已完整装载 no-op;部分失败后 [重试] 可重拉。 */
     fun browse() {
-        val s = _state.value
-        if (s.searching) return
-        if (s.browsing && s.results.isNotEmpty()) return
-        nextPage = 0
-        _state.update { it.copy(searching = true, browsing = true, errorMessage = null) }
-        fetch(append = false)
-    }
-
-    /** 发起搜索(page 0):搜索中/空关键词 no-op;未配置给中文提示不触网。 */
-    fun search() {
-        val s = _state.value
-        if (s.searching) return
+        if (loadingNow || loaded) return
         if (!configured) {
             _state.update { it.copy(errorMessage = MSG_NOT_CONFIGURED) }
             return
         }
-        val query = s.query.trim()
-        if (query.isEmpty()) return
-        nextPage = 0
-        _state.update {
-            it.copy(searching = true, browsing = false, errorMessage = null, results = emptyList(), canLoadMore = false)
-        }
-        fetch(append = false)
+        loadAll()
     }
 
-    /** 加载下一页并**追加**到结果尾部(按 browsing 模式取数);无可加载页/搜索中 no-op。 */
-    fun loadMore() {
-        val s = _state.value
-        if (s.searching || !s.canLoadMore) return
-        _state.update { it.copy(searching = true, errorMessage = null) }
-        fetch(append = true)
-    }
-
-    private fun fetch(append: Boolean) {
-        val page = nextPage
-        val browsing = _state.value.browsing
-        val query = _state.value.query.trim()
+    private fun loadAll() {
+        loadingNow = true
+        _state.update { it.copy(loading = true, errorMessage = null) }
         viewModelScope.launch {
-            val tracks = try {
-                // transport 为阻塞 I/O(HttpURLConnection),必须切 IO,避免主线程网络异常
-                withContext(Dispatchers.IO) {
-                    if (browsing) browsePage(page) else searchPage(query, page)
+            val acc = mutableListOf<SourceTrack>()
+            var page = 0
+            while (true) {
+                val tracks = try {
+                    // transport 为阻塞 I/O(HttpURLConnection),必须切 IO,避免主线程网络异常
+                    withContext(Dispatchers.IO) { browsePage(page) }
+                } catch (e: CancellationException) {
+                    loadingNow = false
+                    throw e
+                } catch (e: Exception) {
+                    // 错误分类(沿用原评审定版):HTTP 401 与协议错误码 40 = 账号配置过期;
+                    // 其余(DNS/超时/CF 502/解析异常)= 服务器暂不可用。部分已拉结果诚实展示。
+                    loadingNow = false
+                    loaded = false // 部分失败非完整装载:保 [重试] 可用
+                    val msg = if (e.message?.let { it.contains("HTTP 401") || it.contains("用户名或密码错误") } == true) {
+                        MSG_AUTH_EXPIRED
+                    } else {
+                        MSG_SERVER_UNAVAILABLE
+                    }
+                    val partial = acc.toList()
+                    if (partial.isNotEmpty()) allTracks = partial.distinctBy { it.trackId }
+                    _state.update {
+                        it.copy(
+                            loading = false,
+                            errorMessage = msg,
+                            results = filterFrom(partial, it.query),
+                        )
+                    }
+                    return@launch
                 }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                // 错误分类(设计评审定版+终审 P2-3):HTTP 层 401 与协议层错误码 40(SubsonicClient
-                // 译文「用户名或密码错误」,token 派生体系下服务器改密即触发)都归账号配置过期;
-                // 其余(DNS/超时/CF 502/解析异常)= 服务器暂不可用。文案须可行动(修订 1)
-                val msg = if (e.message?.let { it.contains("HTTP 401") || it.contains("用户名或密码错误") } == true) {
-                    MSG_AUTH_EXPIRED
-                } else {
-                    MSG_SERVER_UNAVAILABLE
-                }
-                _state.update { it.copy(searching = false, errorMessage = msg) }
-                return@launch
+                if (tracks.isEmpty()) break
+                acc += tracks
+                page++
             }
-            nextPage = page + 1
-            // 评审范式沿用:追加在 CAS 内取 st.results,防与 IO 侧 update 并发丢条目
-            _state.update {
-                it.copy(
-                    searching = false,
-                    errorMessage = null,
-                    results = if (append) it.results + tracks else tracks,
-                    canLoadMore = tracks.isNotEmpty(),
-                )
-            }
-            // 自愈:搜索完成时 query 已被清空(搜索中删字)→ 自动回全库,不留悬空搜索结果
-            if (!browsing && _state.value.query.isBlank()) browse()
+            allTracks = acc.distinctBy { it.trackId }
+            loadingNow = false
+            loaded = true
+            _state.update { it.copy(loading = false, errorMessage = null, results = filterAll(it.query)) }
         }
     }
 
-    /** 播放当前列表(全库/搜索结果)第 index 项:整页入队,从 index 起播(越界 no-op)。 */
+    /** 过滤(全库快照版):query 空 = 全库;非空 = title/artist/album 忽略大小写包含。 */
+    private fun filterAll(query: String): List<SourceTrack> = filterFrom(allTracks, query)
+
+    private fun filterFrom(source: List<SourceTrack>, rawQuery: String): List<SourceTrack> {
+        val q = rawQuery.trim()
+        if (q.isEmpty()) return source
+        return source.filter { t ->
+            t.title.contains(q, ignoreCase = true) ||
+                t.artist?.contains(q, ignoreCase = true) == true ||
+                t.album?.contains(q, ignoreCase = true) == true
+        }
+    }
+
+    /** 播放显示列表第 index 项:整表入队(浏览态 = 全库)从 index 起播(越界 no-op)。 */
     fun playAt(index: Int) {
         val results = _state.value.results
         if (index !in results.indices) return

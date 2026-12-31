@@ -24,10 +24,8 @@ class SubsonicRepository(private val client: SubsonicClient) {
     suspend fun albumSongs(albumId: String): List<SourceTrack> =
         client.getAlbum(albumId).songs.map { toSourceTrack(it) }
 
-    /** 库内搜索(page 从 0 起,search3 空查询=全量歌曲分页)。 */
-    suspend fun search(query: String, page: Int): List<SourceTrack> =
-        client.search3(query = query, songCount = SEARCH_PAGE_SIZE, songOffset = page * SEARCH_PAGE_SIZE)
-            .map { toSourceTrack(it) }
+    // 库内搜索已移除(2026-12-30 全量列表改版):全库在 VM 内存过滤,服务端 search3
+    // 仅余 browseAllSongs 通道(空查询=全量歌曲分页,测试覆盖同端点解析)。
 
     /**
      * 歌词编排:client 内部已两级回退(结构化→legacy),此处归一为文本——
@@ -65,9 +63,7 @@ class SubsonicRepository(private val client: SubsonicClient) {
     }
 
     companion object {
-        const val SEARCH_PAGE_SIZE = 50
-
-        /** 全库浏览分页(在线 Tab 首屏自动加载;用户拍板 2026-12-30:小库直出,加载更多按需)。 */
+        /** 全库浏览分页(2026-12-30 全量列表改版:VM 内分页循环拉到空页,一次装满全库)。 */
         const val BROWSE_PAGE_SIZE = 20
     }
 }
