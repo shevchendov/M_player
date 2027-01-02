@@ -10,15 +10,15 @@
   today_list.txt       今日清单（每行「歌名 - 歌手」，给 download_playlist.py）
   today_detail.json    推荐明细（配额/得分/排除统计，可追溯）
 
-因子体系（复审定稿）：
-  语种配额   画像地区先验（广州 → 粤 .35 / 国 .40 / 英 .15 / 日 .10）+ 日期种子 ±抖动
-  年代窗口   1989 生 → 童年窗 1994-2004 ×1.4 + 青春窗 2004-2014 ×1.5；1980s ×1.0 经典保底；
-             其余 ×0.8-1.0
-  情绪场景   恋爱中 → 情歌 ×1.1
-  教育弱先验 本科 → 民谣 ×1.05
+因子体系（2027-01-02 配置化定稿：全部系数收进 user_profile.json「因子」节，代码零口味硬编码）：
+  语种配额   画像先验（语种配比 节）+ 日期种子 ±抖动（因子.抖动）
+  年代窗口   相对出生年滑动窗（因子.年代窗口 偏移量）→ 青春/童年权重（因子.年代权重）；
+             1980s 经典保底 = 经典80s 权重；其余 = 其它 权重
+  风格/情绪  查表（因子.风格权重 / 情绪权重），未登记类目回落 1.0
 排除：
   - 曲库已有（文件名归一化精确匹配，含 daily 子目录）
-  - 已推历史（30 天冷却；某语种桶不足时自动放宽 15/7/0 天，保供优先）
+  - 黑名单（画像.黑名单 单曲点名，永久排除）
+  - 已推历史（冷却天数；某语种桶不足时自动放宽 15/7/0 天，保供优先）
 确定性：
   seed = 当天日期 → 同一天重跑产出同一清单（幂等，可追溯可重放）
 """
@@ -93,38 +93,112 @@ def load_music_dir(music_dir: Path) -> set:
     return out
 
 
-# ---------- 因子打分 ----------
+# ---------- 因子配置（2027-01-02 配置化定稿：口味全在 user_profile.json，代码零硬编码） ----------
+
+# 缺省因子：json 缺项/缺节/损坏时逐级兜底（值 = 配置化前现网真实生效值，回归基准；
+# 民谣 1.05 = 旧实现「本科 ×1.05」在现网画像下的实际生效值，情歌 1.1 同理）
+DEFAULT_FACTORS = {
+    "年代权重": {"青春": 1.5, "童年": 1.4, "经典80s": 1.0, "其它": 0.9},
+    "年代窗口": {"童年偏移": [5, 15], "青春偏移": [15, 25]},
+    "风格权重": {"流行": 1.0, "摇滚": 1.0, "抒情": 1.0, "R&B": 1.0, "民谣": 1.05, "舞曲": 1.0},
+    "情绪权重": {"情歌": 1.1, "伤感": 1.0, "思念": 1.0, "励志": 1.0, "欢快": 1.0, "治愈": 1.0, "感悟": 1.0, "青春": 1.0},
+    "抖动": 0.15,
+}
+
+
+def _clamp_w(v) -> float:
+    """权重防呆 clamp 0~3.0（评审修订：下限 0——0=类目永不选，负数同义拦到 0）。"""
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return 1.0
+    return min(3.0, max(0.0, v))
+
+
+def load_profile(path: Path) -> dict:
+    """读画像 + 因子合并兜底：缺项回落 DEFAULT_FACTORS，json 损坏全量回落并告警。
+
+    读取层 clamp（架构定稿）：防呆必须做在读取层，使用层不再各自防。
+    """
+    p = dict(DEFAULT_FACTORS)
+    profile: dict = {}
+    try:
+        profile = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        print(f"[profile] 画像不存在，全量默认因子: {path}")
+    except (json.JSONDecodeError, UnicodeDecodeError) as e:
+        print(f"[profile] ⚠️ 画像解析失败({e})，全量默认因子——请检查 user_profile.json")
+    f = profile.get("因子") or {}
+    if not isinstance(f, dict):
+        f = {}
+    for k, dv in DEFAULT_FACTORS.items():
+        if k == "年代窗口":
+            win = f.get(k) if isinstance(f.get(k), dict) else {}
+            dvw = dict(dv)
+            for wk in ("童年偏移", "青春偏移"):
+                v = win.get(wk)
+                if (isinstance(v, list) and len(v) == 2
+                        and all(isinstance(x, (int, float)) for x in v)):
+                    dvw[wk] = [int(v[0]), int(v[1])]
+            p[k] = dvw
+        elif k == "抖动":
+            try:
+                p[k] = min(0.5, max(0.0, float(f.get(k, dv))))
+            except (TypeError, ValueError):
+                p[k] = dv
+        else:  # 年代权重/风格权重/情绪权重：逐项 clamp 合并
+            merged = dict(dv)
+            src = f.get(k) if isinstance(f.get(k), dict) else {}
+            for wk in set(merged) | set(src):
+                if wk in src:
+                    merged[wk] = _clamp_w(src[wk])
+            p[k] = merged
+    profile["因子"] = p
+    # 画像级兜底（因子之外的骨干字段）：缺/坏 json 也必须能出完整清单，绝不空转
+    defaults = {
+        "出生年": 1989, "地区": "", "学历": "", "感情状态": "",
+        "语种配比": {"粤": 0.35, "国": 0.40, "英": 0.15, "日": 0.10},
+        "每日数量": 30, "冷却天数": 30, "下架天数": 7, "水位线天数": 45,
+        "黑名单": [],
+    }
+    for k, dv in defaults.items():
+        if k not in profile or profile[k] is None:
+            profile[k] = dv
+        elif k == "语种配比" and not isinstance(profile[k], dict):
+            profile[k] = dv
+    return profile
+
+
+# ---------- 因子打分（乘法模型不变，系数来自 因子 节） ----------
 
 def era_score(profile: dict, era: str) -> float:
-    birth = profile.get("birth_year", 1989)
-    childhood = (birth + 5, birth + 15)   # 1994-2004
-    youth = (birth + 15, birth + 25)      # 2004-2014
+    factors = profile["因子"]
+    w = factors["年代权重"]
+    birth = profile.get("出生年", 1989)
+    c_off = factors["年代窗口"]["童年偏移"]
+    y_off = factors["年代窗口"]["青春偏移"]
+    childhood = (birth + c_off[0], birth + c_off[1])
+    youth = (birth + y_off[0], birth + y_off[1])
     decade = int(era.rstrip("s")) if era.rstrip("s").isdigit() else None
     if decade is None:
         return 1.0
     lo, hi = decade, decade + 9
     if childhood[0] <= lo and hi <= youth[1]:
-        # 与青春窗重叠度更高按 1.5，与童年窗重叠按 1.4
+        # 与青春窗重叠度更高按 青春权重，与童年窗重叠按 童年权重（原判断顺序复刻）
         if lo >= youth[0] - 9:
-            return 1.5
-        return 1.4
+            return w["青春"]
+        return w["童年"]
     if era == "1980s":
-        return 1.0  # 经典保底
-    return 0.9
+        return w["经典80s"]  # 经典保底
+    return w["其它"]
 
 
 def style_score(profile: dict, style: str) -> float:
-    s = 1.0
-    if profile.get("education") == "本科" and style == "民谣":
-        s *= 1.05
-    return s
+    return profile["因子"]["风格权重"].get(style, 1.0)
 
 
 def mood_score(profile: dict, mood: str) -> float:
-    s = 1.0
-    if profile.get("relationship") == "恋爱中" and mood == "情歌":
-        s *= 1.1
-    return s
+    return profile["因子"]["情绪权重"].get(mood, 1.0)
 
 
 def score_track(profile: dict, track) -> float:
@@ -135,11 +209,12 @@ def score_track(profile: dict, track) -> float:
 # ---------- 配额 ----------
 
 def quota_for_day(profile: dict, today: date) -> dict:
-    """语种基座配比 + 日期种子 ±15% 抖动 → 四舍五入凑满 count。"""
-    count = profile.get("count", 30)
-    base = profile.get("lang_quota", {})
+    """语种基座配比 + 日期种子 ±抖动（幅度=因子.抖动）→ 四舍五入凑满 count。"""
+    count = profile.get("每日数量", 30)
+    base = profile.get("语种配比", {})
+    jitter = profile["因子"]["抖动"]
     rng = random.Random(f"quota-{today.isoformat()}")
-    jittered = {k: v * rng.uniform(0.85, 1.15) for k, v in base.items()}
+    jittered = {k: v * rng.uniform(1.0 - jitter, 1.0 + jitter) for k, v in base.items()}
     total = sum(jittered.values()) or 1.0
     raw = {k: count * v / total for k, v in jittered.items()}
     q = {k: int(v) for k, v in raw.items()}
@@ -152,21 +227,27 @@ def quota_for_day(profile: dict, today: date) -> dict:
 
 # ---------- 抽取 ----------
 
-def pick(profile: dict, pool, today: date, music_names: set, hist_names: set):
-    """按语种配额分桶加权抽取。返回 (chosen, stats)。"""
+def pick(profile: dict, pool, today: date, music_names: set, blacklist: set | None = None):
+    """按语种配额分桶加权抽取。返回 (chosen, stats)。
+
+    排除三层：曲库已有 / 冷却放宽 / 黑名单（单曲点名，永不选）。
+    全零桶兜底：桶内加权和为 0（如整桶都是权重 0 的类目）→ 均匀抽取，绝不抛异常。
+    """
     rng = random.Random(f"pick-{today.isoformat()}")
     quota = quota_for_day(profile, today)
+    blacklist = blacklist or set()
     buckets = defaultdict(list)
     for t in pool:
         buckets[t[1]].append(t)
 
-    # 冷却放宽阶梯：30 → 15 → 7 → 0 天
-    steps = [profile.get("exclude_days", 30), 15, 7, 0]
+    # 冷却放宽阶梯：冷却天数 → 15 → 7 → 0 天
+    steps = [profile.get("冷却天数", 30), 15, 7, 0]
     hist_by_step = {}
     for d in steps:
         hist_by_step[d] = load_history(HISTORY_PATH, d) if HISTORY_PATH.exists() else set()
 
-    chosen, stats = [], {"pool": len(pool), "excluded_music": 0, "cooldown_relaxed_to": None}
+    chosen, stats = [], {"pool": len(pool), "excluded_music": 0, "excluded_blacklist": 0,
+                         "cooldown_relaxed_to": None}
     used = set()
     for lang in sorted(quota, key=lambda k: -quota[k]):
         want = quota[lang]
@@ -174,6 +255,10 @@ def pick(profile: dict, pool, today: date, music_names: set, hist_names: set):
         # 排除：曲库已有
         avail = [t for t in bucket if norm_name(t[0]) not in music_names]
         stats["excluded_music"] += len(bucket) - len(avail)
+        # 排除：黑名单（单曲级，不参与冷却放宽）
+        noblack = [t for t in avail if norm_name(t[0]) not in blacklist]
+        stats["excluded_blacklist"] += len(avail) - len(noblack)
+        avail = noblack
         # 冷却放宽
         for d in steps:
             if d == steps[0]:
@@ -181,7 +266,7 @@ def pick(profile: dict, pool, today: date, music_names: set, hist_names: set):
             cand = [t for t in avail if norm_name(t[0]) not in hist_by_step[d]]
             if len(cand) >= want or d == steps[-1]:
                 break
-        # 桶内按分加权抽（不含替换）
+        # 桶内按分加权抽（不含替换）；全零桶 → 均匀抽取兜底
         weights = [score_track(profile, t) for t in cand]
         take = min(want, len(cand))
         if take <= 0:
@@ -192,7 +277,10 @@ def pick(profile: dict, pool, today: date, music_names: set, hist_names: set):
             if not idx_pool:
                 break
             w = [weights[i] for i in idx_pool]
-            i = rng.choices(idx_pool, weights=w, k=1)[0]
+            if sum(w) <= 0:
+                i = rng.choice(idx_pool)
+            else:
+                i = rng.choices(idx_pool, weights=w, k=1)[0]
             picked.add(i)
         for i in picked:
             chosen.append(cand[i])
@@ -218,10 +306,15 @@ def main() -> int:
     if not POOL_PATH.exists():
         print(f"[select] 候选池不存在: {POOL_PATH}")
         return 1
-    profile = json.loads(PROFILE_PATH.read_text(encoding="utf-8"))
+    profile = load_profile(PROFILE_PATH)
+    f = profile["因子"]
+    print(f"[profile] 生效因子: 年代={f['年代权重']} 风格={f['风格权重']} 情绪={f['情绪权重']} 抖动={f['抖动']}")
+    blacklist = {norm_name(n) for n in profile.get("黑名单", []) if str(n).strip()}
+    if blacklist:
+        print(f"[profile] 黑名单 {len(blacklist)} 首（永久排除）")
     pool = load_pool(POOL_PATH)
     today = date.today()
-    chosen, stats = pick(profile, pool, today, load_music_dir(music_dir), load_history(HISTORY_PATH, profile.get("exclude_days", 30)))
+    chosen, stats = pick(profile, pool, today, load_music_dir(music_dir), blacklist)
 
     list_path = out_dir / "today_list.txt"
     list_path.write_text("\n".join(t[0] for t in chosen) + ("\n" if chosen else ""), encoding="utf-8")

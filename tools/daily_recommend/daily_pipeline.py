@@ -44,15 +44,24 @@ PLAYLIST_NAME = "每日推荐"
 COUNT = 30
 MAX_ROUNDS = 5
 SCAN_TIMEOUT_SEC = 600
-RETAIN_DAYS = 7
+RETAIN_DAYS = 7          # 兜底值；实际读 user_profile.json「下架天数」
 DL_TIMEOUT_SEC = 90 * 60
 # 预下载缓存池(2026-12-31 三轮评审定稿):策展/下载/上架三解耦
 POOL_STORAGE = Path(r"D:\navidrome\pool_storage")
-WATERMARK_DAYS = 45
+WATERMARK_DAYS = 45      # 兜底值；实际读 user_profile.json「水位线天数」
 
 sys.path.insert(0, str(HERE))
 from download_playlist import sanitize_filename  # 与下载工具同款文件名清洗,取件名严格一致
-from daily_recommend import norm_name
+from daily_recommend import norm_name, load_profile, PROFILE_PATH
+
+
+def profile_val(key: str, fallback):
+    """读画像单值（2027-01-02 配置化定稿：下架期/水位线与选歌同源 user_profile.json，
+    消掉「pipeline 硬编码 7 天、json 改了不生效」的两处不同源）。坏/缺回落 fallback。"""
+    try:
+        return load_profile(PROFILE_PATH).get(key, fallback)
+    except Exception:
+        return fallback
 
 
 def log(msg: str) -> None:
@@ -273,7 +282,8 @@ def step_retire() -> list[str]:
     keep = set()
     if KEEP.exists():
         keep = {l.strip() for l in KEEP.read_text(encoding="utf-8").splitlines() if l.strip()}
-    cutoff = time.time() - RETAIN_DAYS * 86400
+    retain = profile_val("下架天数", RETAIN_DAYS)
+    cutoff = time.time() - retain * 86400
     moved = []
     for p in sorted(MUSIC_DAILY.glob("*.m4a")):
         if p.stat().st_mtime >= cutoff or p.name in keep:
@@ -305,13 +315,14 @@ def step_watermark() -> int:
         data = json.loads(HISTORY.read_text(encoding="utf-8"))
         for day_names in data.get("days", {}).values():
             pushed.update(norm_name(n) for n in day_names)
+    watermark = profile_val("水位线天数", WATERMARK_DAYS)
     fresh = sum(1 for p in POOL_STORAGE.glob("*.m4a") if norm_name(p.stem) not in pushed)
     days_left = fresh // COUNT
     log(f"水位线：暂存区可用 {fresh} 首 ≈ {days_left} 天")
     flag = HERE.parent / "pool_low_watermark.flag"
-    if days_left < WATERMARK_DAYS:
+    if days_left < watermark:
         flag.write_text(str(days_left), encoding="utf-8")
-        log(f"⚠️ 低于 {WATERMARK_DAYS} 天水位，写告警 flag（触发续池）")
+        log(f"⚠️ 低于 {watermark} 天水位，写告警 flag（触发续池）")
     else:
         flag.unlink(missing_ok=True)
     return days_left
