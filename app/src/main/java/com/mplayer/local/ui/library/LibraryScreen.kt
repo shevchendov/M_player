@@ -349,6 +349,9 @@ fun LibraryScreen(
 
                 if (nav.selectedTab == TAB_DAILY) {
                     // 「每日推荐」Tab(2026-12-31 v0.8.0):服务器歌单「每日推荐」= 当天 30 首
+                    // 进 Tab 自动刷新(2027-01-02 修):VM 存活期不重拉导致跨天旧清单——
+                    // refresh 内 loadingNow 防重入,失败保留旧清单仅加错误条
+                    LaunchedEffect(Unit) { dailyModel.refresh() }
                     DailyPane(
                         model = dailyModel,
                         onOpenSettings = onOpenSettings,
