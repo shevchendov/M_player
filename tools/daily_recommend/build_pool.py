@@ -24,7 +24,11 @@ def norm(s: str) -> str:
 def main() -> int:
     exclude_dir = Path(sys.argv[1]) if len(sys.argv) > 1 else None
     rows, seen = [], set()
-    for f in sorted(PARTS.glob("*.tsv")):
+    # 合并顺序（2027-01-02 修）：dj.tsv 排最后——DJ 版用原曲名策展，与原池原版撞键时
+    # 保留原池标注（摇滚/抒情/民谣…），否则会被改标「舞曲」绕过民谣/伤感 ×0 开关，
+    # 且下载命中的多半是原版资源。dj 分片只贡献纯新增的真·DJ 舞曲。
+    ordered = sorted(PARTS.glob("*.tsv"), key=lambda f: (f.stem == "dj", f.stem))
+    for f in ordered:
         for line in f.read_text(encoding="utf-8").splitlines():
             parts = [p.strip() for p in line.split("\t")]
             if len(parts) < 5 or not parts[0]:
