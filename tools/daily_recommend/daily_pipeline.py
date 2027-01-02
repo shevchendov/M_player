@@ -12,6 +12,7 @@ r"""每日推荐全流水线编排（笔记本每日 05:00 任务计划入口）
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -45,6 +46,13 @@ MAX_ROUNDS = 5
 SCAN_TIMEOUT_SEC = 600
 RETAIN_DAYS = 7
 DL_TIMEOUT_SEC = 90 * 60
+# 预下载缓存池(2026-12-31 三轮评审定稿):策展/下载/上架三解耦
+POOL_STORAGE = Path(r"D:\navidrome\pool_storage")
+WATERMARK_DAYS = 45
+
+sys.path.insert(0, str(HERE))
+from download_playlist import sanitize_filename  # 与下载工具同款文件名清洗,取件名严格一致
+from daily_recommend import norm_name
 
 
 def log(msg: str) -> None:
@@ -118,7 +126,39 @@ def _nd_token(password_md5_base: str) -> str:
 
 # ---------- 流水线各步 ----------
 
-def step_download(today_list: Path) -> list[Path]:
+def step_fulfill(names: list[str]) -> list[str]:
+    """取件（预下载缓存池模式）：暂存区复制 → daily；缺的回源下载（多轮补漏兜底）。
+
+    正常路径零下载（池先跑批预下），每日上架与 B站风控彻底解耦。
+    返回今日清单中已落实的**原始清单名**（冷却档案/写歌单都用原始名）。
+    """
+    copied, fulfilled, missing = 0, [], []
+    for n in names:
+        fname = f"{sanitize_filename(n)}.m4a"
+        dst = MUSIC_DAILY / fname
+        if dst.exists():
+            fulfilled.append(n)
+            continue
+        src = POOL_STORAGE / fname
+        if src.exists():
+            shutil.copy2(src, dst)
+            copied += 1
+            fulfilled.append(n)
+        else:
+            missing.append(n)
+    log(f"取件：暂存区复制 {copied}，已存在 {len(fulfilled)-copied}，池缺 {len(missing)}")
+    if missing:
+        # 回源兜底（池缺货/终败剔除歌）：写清单走既有多轮补漏
+        src_list = HERE / "backfill_list.txt"
+        src_list.write_text("\n".join(missing) + "\n", encoding="utf-8")
+        step_download_backfill(src_list)
+        for n in missing:
+            if (MUSIC_DAILY / f"{sanitize_filename(n)}.m4a").exists():
+                fulfilled.append(n)
+    return fulfilled
+
+
+def step_download_backfill(today_list: Path) -> list[Path]:
     """调 download_playlist.py 多轮补漏（≤5 轮），返回今日成功落盘文件。"""
     script = HERE / "download_playlist.py"
     fail_file = MUSIC_DAILY / "失败清单.txt"  # 工具把失败清单写到 out_dir(实测 L283)
@@ -157,35 +197,47 @@ def step_download(today_list: Path) -> list[Path]:
     return sorted(MUSIC_DAILY.glob("*.m4a"), key=lambda p: p.stat().st_mtime)
 
 
-def step_wait_scan(token: str, wanted: int) -> int:
-    """轮询等待 Navidrome 扫描入库（今日 daily 文件数 vs API 可见数）。
+def step_wait_scan(token: str, wanted_fnames: set) -> int:
+    """轮询等待 Navidrome 扫描入库（按**今日文件名集合**精确确认）。
 
     实测(2026-12-31)：/api/song 返回的 path 是相对 MusicFolder 的路径
     （如 daily\\xxx.m4a），按相对形态归一后匹配,不能用绝对前缀。
+    按名集合而非 daily 总数：daily 里还有前几日未下架的文件，总数比对会误判。
     """
     deadline = time.time() + SCAN_TIMEOUT_SEC
     while time.time() < deadline:
         songs = nd_songs(token)
-        cnt = sum(1 for s in songs if "daily/" in (s.get("path") or "").replace("\\", "/").lower())
-        if cnt >= wanted:
-            log(f"扫描确认：daily 入库 {cnt}/{wanted}")
+        seen = {Path(s.get("path") or "").name for s in songs
+                if "daily/" in (s.get("path") or "").replace("\\", "/").lower()}
+        cnt = len(seen & wanted_fnames)
+        if cnt >= len(wanted_fnames):
+            log(f"扫描确认：今日 {cnt}/{len(wanted_fnames)} 入库")
             return cnt
-        log(f"等待扫描… daily 可见 {cnt}/{wanted}")
+        log(f"等待扫描… 今日可见 {cnt}/{len(wanted_fnames)}")
         time.sleep(30)
     log("扫描等待超时（按当前可见量继续）")
     return -1
 
 
+def _match_key(s: str) -> str:
+    """歌单匹配键：仅保留字母/数字/汉字（\\W 与下划线全去，Unicode 下汉字保留）。
+
+    比裸 lower 强：对唱歌「A/B」清单名 vs Windows 文件名「A＆B」（sanitize 改写
+    `/`）等标点差异全兜住——「罗大佑/张艾嘉」与「罗大佑＆张艾嘉」归同键。
+    """
+    return re.sub(r"[\W_]+", "", s).lower()
+
+
 def step_write_playlist(token: str, names: list[str]) -> int:
-    """清单 → 曲目 id（文件名匹配）→ 覆盖写「每日推荐」歌单。返回写入数。"""
+    """清单 → 曲目 id（强归一化名字匹配）→ 覆盖写「每日推荐」歌单。返回写入数。"""
     songs = nd_songs(token)
     by_name = {}
     for s in songs:
         stem = Path(s.get("path") or "").stem
-        by_name[stem.strip().lower()] = s["id"]
+        by_name[_match_key(stem)] = s["id"]
     ids, missed = [], []
     for n in names:
-        sid = by_name.get(n.strip().lower())
+        sid = by_name.get(_match_key(n))
         (ids.append(sid) if sid else missed.append(n))
     if missed:
         log(f"未匹配到 id {len(missed)} 首（未入库/命名差异）: {missed[:3]}...")
@@ -199,7 +251,11 @@ def step_write_playlist(token: str, names: list[str]) -> int:
 
 
 def step_retire() -> list[str]:
-    r"""下架：daily\ 内 mtime 超 retain_days 的文件 → archive\（keep.txt 命中的跳过）。"""
+    r"""下架：daily\ 内 mtime 超 retain_days 的文件 → archive\（keep.txt 命中的跳过）。
+
+    缓存池模式下暂存区有原件：直接删工作副本（archive 不再累积增长）；
+    暂存区没有的（旧模式歌/回源歌）保持移 archive 兼容。
+    """
     ARCHIVE.mkdir(parents=True, exist_ok=True)
     keep = set()
     if KEEP.exists():
@@ -209,19 +265,50 @@ def step_retire() -> list[str]:
     for p in sorted(MUSIC_DAILY.glob("*.m4a")):
         if p.stat().st_mtime >= cutoff or p.name in keep:
             continue
-        dest = ARCHIVE / p.name
-        shutil.move(str(p), str(dest))
+        if (POOL_STORAGE / p.name).exists():
+            p.unlink()
+        else:
+            shutil.move(str(p), str(ARCHIVE / p.name))
         moved.append(p.name)
     if moved:
-        log(f"下架 {len(moved)} 首 → archive: {moved[:3]}...")
+        log(f"下架 {len(moved)} 首: {moved[:3]}...")
     else:
         log("无到期下架")
     return moved
 
 
+def step_watermark() -> int:
+    """水位线保供（三轮评审定稿）：暂存区「未推过」件数 → 可支撑天数。
+
+    低于 [WATERMARK_DAYS] 天写告警 flag（automation 巡检读 flag 触发续池，
+    水位驱动而非定时——余量结构性 >45 天，永不断供）；回到水位上自动清 flag。
+    """
+    if not POOL_STORAGE.exists():
+        log("⚠️ 暂存区不存在，水位告警")
+        (HERE.parent / "pool_low_watermark.flag").write_text("0", encoding="utf-8")
+        return 0
+    pushed: set = set()
+    if HISTORY.exists():
+        data = json.loads(HISTORY.read_text(encoding="utf-8"))
+        for day_names in data.get("days", {}).values():
+            pushed.update(norm_name(n) for n in day_names)
+    fresh = sum(1 for p in POOL_STORAGE.glob("*.m4a") if norm_name(p.stem) not in pushed)
+    days_left = fresh // COUNT
+    log(f"水位线：暂存区可用 {fresh} 首 ≈ {days_left} 天")
+    flag = HERE.parent / "pool_low_watermark.flag"
+    if days_left < WATERMARK_DAYS:
+        flag.write_text(str(days_left), encoding="utf-8")
+        log(f"⚠️ 低于 {WATERMARK_DAYS} 天水位，写告警 flag（触发续池）")
+    else:
+        flag.unlink(missing_ok=True)
+    return days_left
+
+
 def step_history(names: list[str], failed: list[str]) -> None:
+    """当天档案**覆盖**语义（选歌 seed 幂等，重跑同一天结果相同）——
+    extend 会把补跑变成重复记录，冷却比对虽然 set 化无害但脏数据。"""
     data = json.loads(HISTORY.read_text(encoding="utf-8")) if HISTORY.exists() else {"days": {}}
-    data["days"].setdefault(date.today().isoformat(), []).extend(names)
+    data.setdefault("days", {})[date.today().isoformat()] = list(names)
     data.setdefault("failed_log", {})[date.today().isoformat()] = failed
     HISTORY.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
 
@@ -243,21 +330,22 @@ def main() -> int:
         log("今日清单为空（池耗尽？），终止")
         return 2
 
-    # 2. 下载（多轮补漏）
-    files = step_download(HERE / "today_list.txt")
-    got_names = [p.stem for p in files]
-    failed = [n for n in names if n not in got_names]
-    log(f"下载完成：成功 {len(got_names)}/{len(names)}")
+    # 2. 取件（暂存区复制优先，缺才回源）——预下载缓存池模式
+    fulfilled = step_fulfill(names)
+    log(f"取件完成：今日落实 {len(fulfilled)}/{len(names)}")
 
-    # 3. 等扫描 + 4. 写歌单
+    # 3. 等扫描（按今日文件名集合精确确认）+ 4. 写歌单
     token = nd_login()
-    step_wait_scan(token, len(got_names))
-    written = step_write_playlist(token, got_names)
+    today_fnames = {f"{sanitize_filename(n)}.m4a" for n in fulfilled}
+    step_wait_scan(token, today_fnames)
+    written = step_write_playlist(token, fulfilled)
 
-    # 5. 下架 + 6. 档案
+    # 5. 下架 + 6. 水位线 + 7. 档案
     retired = step_retire()
-    step_history(got_names, failed)
-    log(f"===== 流水线完成：入歌单 {written}，下架 {len(retired)}，失败 {len(failed)} =====")
+    step_watermark()
+    failed = [n for n in names if n not in fulfilled]
+    step_history(fulfilled, failed)
+    log(f"===== 流水线完成：入歌单 {written}，下架 {len(retired)}，缺 {len(failed)} =====")
     return 0
 
 
