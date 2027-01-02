@@ -78,21 +78,35 @@ def nd_songs(token: str) -> list:
     return json.loads(urllib.request.urlopen(req, timeout=120).read())
 
 
-def nd_playlist_find(token: str) -> dict | None:
-    """按名找歌单（Navidrome 原生 /api/playlist）。"""
+def nd_playlist_delete_all(token: str) -> int:
+    """删除所有同名「每日推荐」歌单，返回删除数。
+
+    背景(2027-01-02 修)：Navidrome 0.66 的 createPlaylist(existingPlaylistId)
+    实测是**复制建新不删旧**——每次流水线覆盖写都堆一个新同名歌单，而
+    app getPlaylists 按名取第一个(最旧)→ 永远显示最旧清单。改为先删光再建。
+    """
     req = urllib.request.Request(f"{BASE}/api/playlist?_end=200&_start=0",
                                  headers={"x-nd-authorization": f"Bearer {token}"})
-    for pl in json.loads(urllib.request.urlopen(req, timeout=30).read()):
-        if pl.get("name") == PLAYLIST_NAME:
-            return pl
-    return None
+    stale = [pl["id"] for pl in json.loads(urllib.request.urlopen(req, timeout=30).read())
+             if pl.get("name") == PLAYLIST_NAME]
+    n = 0
+    for pid in stale:
+        params = {"u": _nd_user(), "t": _nd_token(token[:16]), "s": "dailysalt",
+                  "v": "1.16.1", "c": "dailyRecommend", "f": "json", "id": pid}
+        urllib.request.urlopen(f"{BASE}/rest/deletePlaylist?{urllib.parse.urlencode(params)}",
+                               timeout=30).read()
+        n += 1
+    if n:
+        log(f"清理同名旧歌单 {n} 个")
+    return n
 
 
-def nd_playlist_replace(token: str, playlist: dict | None, song_ids: list[str]) -> str:
-    """原子覆盖写歌单：Subsonic createPlaylist(existingPlaylistId) 更新 / 无则新建。"""
-    salt, ck = "dailysalt", token[:16]
-    params = {"u": _nd_user(), "t": _nd_token(ck), "s": salt, "v": "1.16.1", "c": "dailyRecommend",
-              "f": "json", "name": PLAYLIST_NAME, "existingPlaylistId": playlist["id"] if playlist else ""}
+def nd_playlist_replace(token: str, song_ids: list[str]) -> str:
+    """覆盖写歌单(2027-01-02 修)：先删光同名 → 全新建（不用 existingPlaylistId，
+    那会复制堆积旧歌单）。"""
+    nd_playlist_delete_all(token)
+    params = {"u": _nd_user(), "t": _nd_token(token[:16]), "s": "dailysalt",
+              "v": "1.16.1", "c": "dailyRecommend", "f": "json", "name": PLAYLIST_NAME}
     q = urllib.parse.urlencode(params, doseq=True)
     for sid in song_ids:
         q += "&songId=" + urllib.parse.quote(sid)
@@ -244,8 +258,7 @@ def step_write_playlist(token: str, names: list[str]) -> int:
     if not ids:
         log("无可用曲目，跳过写歌单")
         return 0
-    pl = nd_playlist_find(token)
-    new_id = nd_playlist_replace(token, pl, ids)
+    new_id = nd_playlist_replace(token, ids)
     log(f"歌单「{PLAYLIST_NAME}」已覆盖写入 {len(ids)} 首（id={new_id}）")
     return len(ids)
 
